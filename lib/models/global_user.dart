@@ -1,3 +1,5 @@
+import 'json_utils.dart';
+
 class GlobalUser {
   final int id;
   final String? username;
@@ -43,12 +45,16 @@ class GlobalUser {
   }
 
   factory GlobalUser.fromJson(Map<String, dynamic> json) {
+    // D6: толерантный разбор.
+    final id = asInt(json['id']);
     return GlobalUser(
-      id: json['id'] as int,
-      username: json['username'] as String?,
-      displayName: json['display_name'] as String? ?? json['username'] ?? 'User #${json['id']}',
-      uploadCount: (json['upload_count'] as num?)?.toInt() ?? 0,
-      avatarUrl: (json['avatar_url'] ?? json['avatar'] ?? json['photo_url']) as String?,
+      id: id,
+      username: asStringOrNull(json['username']),
+      displayName: asStringOrNull(json['display_name']) ??
+          asStringOrNull(json['username']) ??
+          'User #$id',
+      uploadCount: asInt(json['upload_count']),
+      avatarUrl: asStringOrNull(json['avatar_url'] ?? json['avatar'] ?? json['photo_url']),
     );
   }
 }

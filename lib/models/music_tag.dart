@@ -1,3 +1,5 @@
+import 'json_utils.dart';
+
 class MusicTag {
   final String name;
   final int count;
@@ -11,10 +13,11 @@ class MusicTag {
     if (json is String) {
       return MusicTag(name: json);
     }
-    if (json is Map<String, dynamic>) {
+    if (json is Map) {
+      // D6: толерантный разбор.
       return MusicTag(
-        name: json['name'] as String? ?? json['tag'] as String? ?? '',
-        count: (json['count'] as num?)?.toInt() ?? (json['track_count'] as num?)?.toInt() ?? 0,
+        name: asStringOrNull(json['name']) ?? asStringOrNull(json['tag']) ?? '',
+        count: asIntOrNull(json['count']) ?? asIntOrNull(json['track_count']) ?? 0,
       );
     }
     return MusicTag(name: json.toString());

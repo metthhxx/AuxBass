@@ -1,4 +1,4 @@
-package ru.ganj4craft.aux.aux_player
+package ru.ganj4craft.auxplayer
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -17,13 +17,44 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : AudioServiceActivity() {
     private val CHANNEL = "ru.ganj4craft.aux/display"
+    private val DEEPLINK_CHANNEL = "ru.ganj4craft.aux/deeplink"
     private val NOTIFICATION_CHANNEL_ID = "ru.ganj4craft.aux.channel.audio"
+
+    // Ссылка, с которой запустили приложение (забирается из Dart один раз).
+    private var initialLink: String? = null
+    // Канал для отправки ссылок, пришедших уже после старта.
+    private var deepLinkChannel: MethodChannel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        initialLink = extractDeepLink(intent)
         setHighRefreshRate()
         createNotificationChannel()
         requestNotificationPermission()
+    }
+
+    /// Достаёт из Intent URI, если он относится к нашему приложению.
+    private fun extractDeepLink(intent: Intent?): String? {
+        if (intent == null) return null
+        if (intent.action != Intent.ACTION_VIEW) return null
+        val data: Uri = intent.data ?: return null
+        val scheme = data.scheme?.lowercase() ?: return null
+        if (scheme == "auxbass") return data.toString()
+        if (scheme == "https" || scheme == "http") {
+            val host = data.host?.lowercase() ?: return null
+            if (host == "aux.ganj4craft.ru" || host == "www.aux.ganj4craft.ru") {
+                return data.toString()
+            }
+        }
+        return null
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val link = extractDeepLink(intent) ?: return
+        // Приложение уже запущено — отдаём ссылку сразу в Dart.
+        deepLinkChannel?.invokeMethod("onDeepLink", link)
     }
 
     private fun createNotificationChannel() {
@@ -124,6 +155,20 @@ class MainActivity : AudioServiceActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        // Канал внешних ссылок: Dart забирает стартовую ссылку и слушает новые.
+        val linkChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEEPLINK_CHANNEL)
+        deepLinkChannel = linkChannel
+        linkChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getInitialLink" -> {
+                    result.success(initialLink)
+                    initialLink = null
+                }
+                else -> result.notImplemented()
+            }
+        }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "setHighRefreshRate" -> {

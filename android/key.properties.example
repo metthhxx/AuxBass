@@ -1,0 +1,9 @@
+# Шаблон реквизитов release-подписи.
+# Скопируйте в android/key.properties и заполните реальными значениями.
+# Файл android/key.properties добавлен в .gitignore и НЕ должен попадать в репозиторий.
+
+storePassword=ВАШ_ПАРОЛЬ_ХРАНИЛИЩА
+keyPassword=ВАШ_ПАРОЛЬ_КЛЮЧА
+keyAlias=auxbass
+# Путь относительно каталога android/ (rootProject)
+storeFile=keystore/auxbass-release.jks

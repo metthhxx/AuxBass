@@ -1,3 +1,5 @@
+import 'json_utils.dart';
+
 class Playlist {
   final int id;
   final String name;
@@ -27,12 +29,13 @@ class Playlist {
   }
 
   factory Playlist.fromJson(Map<String, dynamic> json) {
+    // D6: толерантный разбор.
     return Playlist(
-      id: json['id'] as int,
-      name: json['name'] as String? ?? 'Без названия',
-      coverUrl: json['cover_url'] as String?,
-      trackCount: (json['track_count'] as num?)?.toInt() ?? 0,
-      description: json['description'] as String?,
+      id: asInt(json['id']),
+      name: asStringOrNull(json['name']) ?? 'Без названия',
+      coverUrl: asStringOrNull(json['cover_url']),
+      trackCount: asInt(json['track_count']),
+      description: asStringOrNull(json['description']),
     );
   }
 }

@@ -1,4 +1,5 @@
 import 'album.dart';
+import 'json_utils.dart';
 import 'track.dart';
 
 class Artist {
@@ -40,10 +41,15 @@ class Artist {
     }
 
     return Artist(
-      name: json['name'] as String? ?? json['artist'] as String? ?? 'Неизвестный исполнитель',
-      imageUrl: json['image_url'] as String? ?? json['image'] as String? ?? json['avatar_url'] as String?,
-      trackCount: (json['track_count'] as num?)?.toInt() ?? tracksList.length,
-      albumCount: (json['album_count'] as num?)?.toInt() ?? albumsList.length,
+      // D6: толерантный разбор.
+      name: asStringOrNull(json['name']) ??
+          asStringOrNull(json['artist']) ??
+          'Неизвестный исполнитель',
+      imageUrl: asStringOrNull(json['image_url']) ??
+          asStringOrNull(json['image']) ??
+          asStringOrNull(json['avatar_url']),
+      trackCount: asIntOrNull(json['track_count']) ?? tracksList.length,
+      albumCount: asIntOrNull(json['album_count']) ?? albumsList.length,
       albums: albumsList,
       tracks: tracksList,
     );

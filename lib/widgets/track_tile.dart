@@ -1,7 +1,7 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../models/track.dart';
-import '../screens/artist_detail_screen.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
 import '../theme/app_theme.dart';
@@ -41,6 +41,8 @@ class _TrackTileState extends State<TrackTile> {
         setState(() {
           widget.track.isLiked = newStatus;
         });
+        // F5: тактильный отклик на успешный лайк.
+        HapticFeedback.lightImpact();
       }
     } catch (_) {
       // Ignore
@@ -68,11 +70,19 @@ class _TrackTileState extends State<TrackTile> {
     final track = widget.track;
     final isCurrent = widget.isPlaying;
 
-    return InkWell(
-      onTap: widget.onTap,
-      onLongPress: widget.audioHandler != null ? _openActionMenu : null,
-      borderRadius: BorderRadius.circular(12),
-      child: Container(
+    // F3: TalkBack читает строку как одну сущность «трек — артист — длительность»,
+    // а не как набор разрозненных Text-виджетов. excludeSemantics НЕ ставим —
+    // иначе кнопки «лайк» и «⋮» станут недоступны для скринридера.
+    final durationLabel = track.duration > 0 ? ', ${track.formattedDuration}' : '';
+    return Semantics(
+      container: true,
+      button: true,
+      label: '${track.title}, ${track.artist}$durationLabel',
+      child: InkWell(
+        onTap: widget.onTap,
+        onLongPress: widget.audioHandler != null ? _openActionMenu : null,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         child: Row(
           children: [
@@ -126,32 +136,19 @@ class _TrackTileState extends State<TrackTile> {
                   const SizedBox(height: 3),
                   Row(
                     children: [
+                      // Имя артиста — обычный текст без обработчика нажатий.
+                      // Раньше здесь стоял opaque-GestureDetector на всю ширину
+                      // строки, из-за чего случайный тап по подписи уводил
+                      // на страницу исполнителя вместо запуска трека.
+                      // Переход к артисту доступен из меню «⋮» / долгого тапа.
                       Flexible(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: widget.audioHandler != null
-                              ? () {
-                                  Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) => ArtistDetailScreen(
-                                        artistName: track.artist,
-                                        audioHandler: widget.audioHandler!,
-                                      ),
-                                    ),
-                                  );
-                                }
-                              : null,
-                          child: Text(
-                            track.artist,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: widget.audioHandler != null
-                                  ? AppTheme.accentLight.withAlpha(220)
-                                  : AppTheme.textSecondary,
-                            ),
+                        child: Text(
+                          track.artist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: AppTheme.textSecondary,
                           ),
                         ),
                       ),
@@ -170,11 +167,24 @@ class _TrackTileState extends State<TrackTile> {
               ),
             ),
 
-            // Иконка играющего трека или длительность
-            if (isCurrent) ...[
-              const Icon(Icons.graphic_eq_rounded, color: AppTheme.accent, size: 22),
-              const SizedBox(width: 4),
-            ],
+            // Длительность трека; у играющего — эквалайзер вместо цифр
+            if (isCurrent)
+              const Padding(
+                padding: EdgeInsets.only(right: 4),
+                child: Icon(Icons.graphic_eq_rounded, color: AppTheme.accent, size: 22),
+              )
+            else if (track.duration > 0)
+              Padding(
+                padding: const EdgeInsets.only(right: 4),
+                child: Text(
+                  track.formattedDuration,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AppTheme.textMuted,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
 
             // Лайк
             IconButton(
@@ -189,6 +199,7 @@ class _TrackTileState extends State<TrackTile> {
                       color: track.isLiked ? AppTheme.accent : AppTheme.textMuted,
                       size: 20,
                     ),
+              tooltip: track.isLiked ? 'Убрать из избранного' : 'Добавить в избранное',
               onPressed: _isLikeLoading ? null : _toggleLike,
             ),
 
@@ -197,10 +208,12 @@ class _TrackTileState extends State<TrackTile> {
               IconButton(
                 visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.more_vert_rounded, color: AppTheme.textMuted, size: 20),
+                tooltip: 'Действия с треком',
                 onPressed: _openActionMenu,
               ),
           ],
         ),
+      ),
       ),
     );
   }

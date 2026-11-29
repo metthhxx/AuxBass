@@ -1,11 +1,14 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../models/playlist.dart';
 import '../models/track.dart';
+import '../services/api_exception.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
 import '../theme/app_theme.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/track_playing_builder.dart';
 import '../widgets/track_tile.dart';
 
 class PlaylistDetailScreen extends StatefulWidget {
@@ -30,6 +33,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   List<Track> _tracks = [];
   bool _isLoading = true;
   bool _isReorderMode = false;
+  String? _error;
+  String _searchQuery = '';
+  final TextEditingController _searchController = TextEditingController();
 
   @override
   void initState() {
@@ -38,8 +44,17 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     _loadTracks();
   }
 
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
   Future<void> _loadTracks() async {
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
     try {
       final list = await _apiService.getPlaylistTracks(_currentPlaylist.id);
       if (mounted) {
@@ -48,14 +63,32 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
           _isLoading = false;
         });
       }
-    } catch (_) {
-      if (mounted) setState(() => _isLoading = false);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          // Раньше сбой выглядел как пустой плейлист — теперь честно.
+          _error = apiErrorMessage(e);
+          _isLoading = false;
+        });
+      }
     }
   }
 
+  /// Треки с учётом поиска по названию и исполнителю.
+  List<Track> get _visibleTracks {
+    if (_searchQuery.isEmpty) return _tracks;
+    final q = _searchQuery.toLowerCase();
+    return _tracks
+        .where((t) =>
+            t.title.toLowerCase().contains(q) ||
+            t.artist.toLowerCase().contains(q))
+        .toList();
+  }
+
   void _playAll({bool shuffle = false}) {
-    if (_tracks.isEmpty) return;
-    final list = List<Track>.from(_tracks);
+    final source = _visibleTracks;
+    if (source.isEmpty) return;
+    final list = List<Track>.from(source);
     if (shuffle) list.shuffle();
     widget.audioHandler.playTrackList(list, 0);
   }
@@ -169,10 +202,32 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     }
   }
 
+  /// Русское склонение: 1 трек / 2–4 трека / 5+ треков.
+  String _pluralTracks(int n) {
+    final mod100 = n % 100;
+    if (mod100 >= 11 && mod100 <= 14) return 'треков';
+    switch (n % 10) {
+      case 1:
+        return 'трек';
+      case 2:
+      case 3:
+      case 4:
+        return 'трека';
+      default:
+        return 'треков';
+    }
+  }
+
   void _onReorder(int oldIndex, int newIndex) async {
+    // F5: тактильный отклик на завершение перетаскивания.
+    HapticFeedback.mediumImpact();
     if (oldIndex < newIndex) {
       newIndex -= 1;
     }
+
+    // Снимок порядка до мутации — для отката, если сервер отклонит запрос.
+    final previousOrder = List<Track>.of(_tracks);
+
     setState(() {
       final item = _tracks.removeAt(oldIndex);
       _tracks.insert(newIndex, item);
@@ -182,7 +237,13 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       final ids = _tracks.map((t) => t.id).toList();
       await _apiService.reorderPlaylistTracks(_currentPlaylist.id, ids);
     } catch (e) {
+      // Откатываем локальный порядок, чтобы UI не расходился с сервером.
       if (mounted) {
+        setState(() {
+          _tracks
+            ..clear()
+            ..addAll(previousOrder);
+        });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Не удалось сохранить новый порядок: $e')),
         );
@@ -249,7 +310,30 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
           Expanded(
             child: _isLoading
                 ? const Center(child: CircularProgressIndicator(color: AppTheme.accent))
-                : CustomScrollView(
+                : _error != null
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 32),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              const Icon(Icons.cloud_off_rounded, size: 60, color: AppTheme.textMuted),
+                              const SizedBox(height: 12),
+                              Text(
+                                _error!,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: AppTheme.textSecondary),
+                              ),
+                              const SizedBox(height: 16),
+                              FilledButton.tonal(
+                                onPressed: _loadTracks,
+                                child: const Text('Повторить'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : CustomScrollView(
                     slivers: [
                       // Шапка плейлиста
                       SliverToBoxAdapter(
@@ -305,9 +389,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                               ),
                               const SizedBox(height: 6),
 
-                              // Количество треков
+                              // Количество треков (со склонением)
                               Text(
-                                '${_tracks.length} треков',
+                                '${_tracks.length} ${_pluralTracks(_tracks.length)}',
                                 style: const TextStyle(fontSize: 14, color: AppTheme.textSecondary),
                               ),
                               const SizedBox(height: 16),
@@ -340,6 +424,43 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                                     ),
                                   ],
                                 ),
+                              if (_tracks.isNotEmpty) ...[
+                                const SizedBox(height: 14),
+                                TextField(
+                                  controller: _searchController,
+                                  onChanged: (val) =>
+                                      setState(() => _searchQuery = val.trim()),
+                                  textInputAction: TextInputAction.search,
+                                  style: const TextStyle(
+                                      color: AppTheme.textPrimary, fontSize: 14),
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    hintText: 'Поиск в плейлисте...',
+                                    hintStyle: const TextStyle(
+                                        color: AppTheme.textMuted, fontSize: 13),
+                                    prefixIcon: const Icon(Icons.search_rounded,
+                                        color: AppTheme.accentLight, size: 20),
+                                    suffixIcon: _searchQuery.isEmpty
+                                        ? null
+                                        : IconButton(
+                                            icon: const Icon(Icons.clear_rounded,
+                                                color: AppTheme.textMuted, size: 18),
+                                            onPressed: () {
+                                              _searchController.clear();
+                                              setState(() => _searchQuery = '');
+                                            },
+                                          ),
+                                    filled: true,
+                                    fillColor: AppTheme.bg2,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                        horizontal: 12, vertical: 10),
+                                    border: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(14),
+                                      borderSide: BorderSide.none,
+                                    ),
+                                  ),
+                                ),
+                              ],
                               const SizedBox(height: 12),
                             ],
                           ),
@@ -360,6 +481,25 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                                 SizedBox(height: 4),
                                 Text('Добавляйте треки через меню «···» у любого трека', style: TextStyle(color: AppTheme.textSecondary, fontSize: 12)),
                               ],
+                            ),
+                          ),
+                        )
+                      else if (_visibleTracks.isEmpty)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 24),
+                            child: Center(
+                              child: Column(
+                                children: [
+                                  const Icon(Icons.search_off_rounded, size: 48, color: AppTheme.bg4),
+                                  const SizedBox(height: 12),
+                                  Text(
+                                    'Ничего не найдено по запросу «$_searchQuery»',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(color: AppTheme.textMuted),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         )
@@ -391,11 +531,12 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                         SliverList(
                           delegate: SliverChildBuilderDelegate(
                             (context, index) {
-                              final track = _tracks[index];
-                              return ValueListenableBuilder<Track?>(
-                                valueListenable: widget.audioHandler.currentTrackNotifier,
-                                builder: (context, current, _) {
-                                  final isCurrent = current?.id == track.id;
+                              final visible = _visibleTracks;
+                              final track = visible[index];
+                              return TrackPlayingBuilder(
+                                currentTrack: widget.audioHandler.currentTrackNotifier,
+                                trackId: track.id,
+                                builder: (context, isCurrent) {
                                   return TrackTile(
                                     track: track,
                                     isPlaying: isCurrent,
@@ -403,13 +544,13 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                                     playlistId: _currentPlaylist.id,
                                     onRemoveFromPlaylist: () => _removeTrack(track),
                                     onTap: () {
-                                      widget.audioHandler.playTrackList(_tracks, index);
+                                      widget.audioHandler.playTrackList(visible, index);
                                     },
                                   );
                                 },
                               );
                             },
-                            childCount: _tracks.length,
+                            childCount: _visibleTracks.length,
                           ),
                         ),
                     ],

@@ -1,3 +1,5 @@
+import 'json_utils.dart';
+
 class User {
   final int id;
   final String? username;
@@ -66,14 +68,15 @@ class User {
   }
 
   factory User.fromJson(Map<String, dynamic> json) {
+    // D6: толерантный разбор.
     return User(
-      id: json['id'] as int,
-      username: json['username'] as String?,
-      firstName: json['first_name'] as String?,
-      lastName: json['last_name'] as String?,
-      photoUrl: (json['photo_url'] ?? json['photoUrl']) as String?,
-      customAvatarUrl: (json['custom_avatar_url'] ?? json['customAvatarUrl']) as String?,
-      avatarUrl: (json['avatar_url'] ?? json['avatarUrl'] ?? json['avatar']) as String?,
+      id: asInt(json['id']),
+      username: asStringOrNull(json['username']),
+      firstName: asStringOrNull(json['first_name']),
+      lastName: asStringOrNull(json['last_name']),
+      photoUrl: asStringOrNull(json['photo_url'] ?? json['photoUrl']),
+      customAvatarUrl: asStringOrNull(json['custom_avatar_url'] ?? json['customAvatarUrl']),
+      avatarUrl: asStringOrNull(json['avatar_url'] ?? json['avatarUrl'] ?? json['avatar']),
     );
   }
 

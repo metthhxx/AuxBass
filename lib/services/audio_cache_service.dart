@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
@@ -29,34 +31,50 @@ class AudioCacheService {
       if (!await _cacheDir!.exists()) {
         await _cacheDir!.create(recursive: true);
       }
+      // A11: лимит проверяем и при старте, а не только после новой загрузки —
+      // иначе кэш, разросшийся в прошлой сессии, остаётся сверх лимита.
+      unawaited(_enforceMaxCacheSize());
     } catch (e) {
       debugPrint('[AudioCacheService] Ошибка инициализации папки кэша: $e');
     }
   }
 
-  File _getTrackFile(int trackId) {
-    return File('${_cacheDir!.path}/$trackId.mp3');
+  /// Короткий детерминированный суффикс версии файла.
+  ///
+  /// `telegram_file_id` меняется при перезаливке аудио, поэтому он и есть
+  /// версия содержимого: старый файл с тем же `trackId` больше не отдаётся.
+  String _versionSuffix(String? version) {
+    if (version == null || version.isEmpty) return '';
+    final digest = md5.convert(utf8.encode(version)).toString();
+    return '_${digest.substring(0, 8)}';
   }
 
-  /// Проверить, скачан ли трек в кэш полностью
-  bool isCached(int trackId) {
+  File _getTrackFile(int trackId, [String? version]) {
+    return File('${_cacheDir!.path}/$trackId${_versionSuffix(version)}.mp3');
+  }
+
+  /// Проверить, скачан ли трек в кэш полностью.
+  ///
+  /// Если известна версия (`telegram_file_id`), проверяется только файл этой
+  /// версии — устаревший кэш после перезаливки трека не считается валидным.
+  bool isCached(int trackId, {String? version}) {
     if (_cacheDir == null) return false;
-    final file = _getTrackFile(trackId);
+    final file = _getTrackFile(trackId, version);
     return file.existsSync() && file.lengthSync() > 1024; // валидный файл > 1KB
   }
 
   /// Получить локальный файл трека из кэша (если существует)
-  File? getCachedFile(int trackId) {
-    if (isCached(trackId)) {
-      return _getTrackFile(trackId);
+  File? getCachedFile(int trackId, {String? version}) {
+    if (isCached(trackId, version: version)) {
+      return _getTrackFile(trackId, version);
     }
     return null;
   }
 
   /// Фоновая загрузка трека в кэш
-  Future<File?> cacheTrackInBackground(int trackId, String streamUrl) {
-    if (isCached(trackId)) {
-      return Future.value(_getTrackFile(trackId));
+  Future<File?> cacheTrackInBackground(int trackId, String streamUrl, {String? version}) {
+    if (isCached(trackId, version: version)) {
+      return Future.value(_getTrackFile(trackId, version));
     }
 
     // Если этот трек уже прямо сейчас скачивается — возвращаем существующий Future
@@ -67,7 +85,7 @@ class AudioCacheService {
     final completer = Completer<File?>();
     _activeDownloads[trackId] = completer.future;
 
-    _doDownload(trackId, streamUrl).then((file) {
+    _doDownload(trackId, streamUrl, version: version).then((file) {
       completer.complete(file);
       _activeDownloads.remove(trackId);
       _enforceMaxCacheSize();
@@ -80,12 +98,12 @@ class AudioCacheService {
     return completer.future;
   }
 
-  Future<File?> _doDownload(int trackId, String streamUrl) async {
+  Future<File?> _doDownload(int trackId, String streamUrl, {String? version}) async {
     await init();
     if (_cacheDir == null) return null;
 
-    final targetFile = _getTrackFile(trackId);
-    final tempFile = File('${_cacheDir!.path}/$trackId.tmp');
+    final targetFile = _getTrackFile(trackId, version);
+    final tempFile = File('${_cacheDir!.path}/$trackId${_versionSuffix(version)}.tmp');
 
     try {
       if (await tempFile.exists()) {
@@ -117,15 +135,19 @@ class AudioCacheService {
   }
 
   /// Предзагрузка трека (preload) для бесшовного перехода
-  Future<void> preloadTrack(int trackId, Future<String> Function() getStreamUrl) async {
-    if (isCached(trackId) || _activeDownloads.containsKey(trackId)) {
+  Future<void> preloadTrack(
+    int trackId,
+    Future<String> Function() getStreamUrl, {
+    String? version,
+  }) async {
+    if (isCached(trackId, version: version) || _activeDownloads.containsKey(trackId)) {
       return;
     }
 
     try {
       debugPrint('[AudioCacheService] Предзагрузка следующего трека $trackId для бесшовного перехода...');
       final streamUrl = await getStreamUrl();
-      await cacheTrackInBackground(trackId, streamUrl);
+      await cacheTrackInBackground(trackId, streamUrl, version: version);
     } catch (e) {
       debugPrint('[AudioCacheService] Ошибка предзагрузки трека $trackId: $e');
     }

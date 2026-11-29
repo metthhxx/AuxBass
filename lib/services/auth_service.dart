@@ -3,6 +3,9 @@ import 'package:dio/dio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/auth_response.dart';
 import '../models/user.dart';
+import 'api_cache.dart';
+import 'nav_state_service.dart';
+import 'playback_state_service.dart';
 
 class AuthService {
   static const String baseUrl = 'https://aux.ganj4craft.ru/api';
@@ -70,7 +73,11 @@ class AuthService {
     }
   }
 
-  /// Проверка валидности сессии через /api/auth/me
+  /// Проверка валидности сессии через /api/auth/me.
+  ///
+  /// Разлогиниваем ТОЛЬКО при явном отказе сервера (401/403).
+  /// Сетевые ошибки, таймауты и 5xx не должны выкидывать пользователя
+  /// из аккаунта — в этом случае возвращаем сохранённого пользователя.
   Future<User?> validateSession() async {
     final token = await getToken();
     if (token == null) return null;
@@ -86,10 +93,18 @@ class AuthService {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_userKey, jsonEncode(user.toJson()));
       return user;
+    } on DioException catch (e) {
+      final status = e.response?.statusCode;
+      if (status == 401 || status == 403) {
+        // Токен действительно недействителен — только здесь разлогиниваем
+        await logout();
+        return null;
+      }
+      // Нет сети / таймаут / сервер лежит — сессию сохраняем
+      return getSavedUser();
     } catch (_) {
-      // Если токен протух
-      await logout();
-      return null;
+      // Некорректный ответ сервера — тоже не выкидываем пользователя
+      return getSavedUser();
     }
   }
 
@@ -98,5 +113,11 @@ class AuthService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_tokenKey);
     await prefs.remove(_userKey);
+    // Чужой аккаунт не должен видеть закешированные списки предыдущего.
+    ApiCache.instance.clear();
+    // Сбрасываем сохранённую навигацию и сессию воспроизведения,
+    // чтобы следующий пользователь не унаследовал чужую очередь и раздел.
+    await NavStateService.clear();
+    await PlaybackStateService.clear();
   }
 }

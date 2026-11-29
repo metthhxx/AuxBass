@@ -14,16 +14,23 @@ import '../models/playlist.dart';
 import '../models/social_user.dart';
 import '../models/track.dart';
 import '../models/user.dart';
+import '../services/api_exception.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
 import '../services/auth_service.dart';
+import '../services/deep_link_service.dart';
+import '../services/nav_state_service.dart';
 import '../services/update_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/offline_banner.dart';
+import '../widgets/track_action_sheet.dart';
+import '../widgets/track_playing_builder.dart';
 import '../widgets/track_tile.dart';
 import 'album_detail_screen.dart';
 import 'artist_detail_screen.dart';
 import 'login_screen.dart';
+import 'now_playing_screen.dart';
 import 'playlist_detail_screen.dart';
 import 'settings_screen.dart';
 import 'user_profile_screen.dart';
@@ -45,11 +52,30 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final ApiService _apiService = ApiService();
   int _currentNavIndex = 0;
+  /// E5: индекс вкладки вынесен в отдельный нотификатор.
+  ///
+  /// Раньше `onPageChanged` вызывал `setState` на всём `HomeScreen`,
+  /// из-за чего при каждом свайпе между вкладками перестраивалось всё
+  /// дерево (5 табов, списки, мини-плеер). Теперь от индекса зависят
+  /// только заголовок AppBar и нижняя навигация.
+  final ValueNotifier<int> _navIndexNotifier = ValueNotifier<int>(0);
 
   // Данные
   List<Track> _allTracks = [];
   int _totalLibraryTracks = 0;
+  // Ленивая подгрузка библиотеки: страницы вместо жадной выкачки всего сразу
+  int _libraryTracksPage = 1;
+  bool _isLoadingMoreLibrary = false;
+  bool _hasMoreLibrary = false;
+  final ScrollController _libraryScrollController = ScrollController();
+
   List<Track> _likedTracks = [];
+  int _likedTracksTotal = 0;
+  int _likedTracksPage = 1;
+  bool _isLoadingMoreLiked = false;
+  bool _hasMoreLiked = false;
+  final ScrollController _likedScrollController = ScrollController();
+
   List<Track> _historyTracks = [];
   List<Track> _globalTracks = [];
   int _globalTracksTotal = 0;
@@ -85,6 +111,14 @@ class _HomeScreenState extends State<HomeScreen> {
   // Библиотека: фильтр подкатегорий (0 - Все треки, 1 - Плейлисты, 2 - Альбомы, 3 - Артисты, 4 - История)
   int _libraryFilterIndex = 0;
 
+  // Поиск внутри разделов (жалоба #2: «нет поиска почти везде»).
+  // Раньше поиск был только на вкладке «Поиск»; теперь фильтр есть
+  // в Библиотеке, Любимых, а также на экранах плейлиста и артиста.
+  String _librarySearchQuery = '';
+  final TextEditingController _librarySearchController = TextEditingController();
+  String _favoritesSearchQuery = '';
+  final TextEditingController _favoritesSearchController = TextEditingController();
+
   // --- 1. Кенты (Социалка и подписки) ---
   List<FeedDrop> _feedDrops = [];
   List<SocialUser> _followingList = [];
@@ -106,12 +140,22 @@ class _HomeScreenState extends State<HomeScreen> {
   List<Artist> _globalArtists = [];
   int _artistsScopeIndex = 0; // 0 - В медиатеке, 1 - Все на сайте
   bool _isLoadingArtists = false;
+  // Ленивая пагинация артистов: сервер отдаёт total, поэтому грузим по страницам
+  int _libraryArtistsTotal = 0;
+  int _globalArtistsTotal = 0;
+  bool _isLoadingMoreArtists = false;
+  final ScrollController _artistsScrollController = ScrollController();
 
   // --- 7. Жанры, теги и рекомендации ---
   List<MusicTag> _searchTags = [];
+  // D9: жанры из /tracks/genres — раньше эндпоинт был мёртвым кодом.
+  List<String> _searchGenres = [];
   List<String> _recentSearches = [];
   List<Track> _popularTracks = [];
   List<Track> _recentTracks = [];
+
+  /// Подписка на внешние ссылки (deep links).
+  StreamSubscription<DeepLinkTarget>? _deepLinkSub;
 
   @override
   void initState() {
@@ -119,11 +163,215 @@ class _HomeScreenState extends State<HomeScreen> {
     _pageController = PageController(initialPage: _currentNavIndex);
     _globalScrollController.addListener(_onGlobalScroll);
     _serverSearchScrollController.addListener(_onServerSearchScroll);
+    _libraryScrollController.addListener(_onLibraryScroll);
+    _likedScrollController.addListener(_onLikedScroll);
+    _artistsScrollController.addListener(_onArtistsScroll);
+    _restoreNavState();
     _loadAllData();
+    _initDeepLinks();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkForUpdates(manual: false);
       _checkNotificationPermissionStatus();
     });
+  }
+
+  // --- Deep links (C1/C2) ---------------------------------------------------
+  // Ссылки вида https://aux.ganj4craft.ru/track/123 и auxbass://album/45
+  // открывают соответствующий экран вместо браузера.
+
+  void _initDeepLinks() {
+    _deepLinkSub = DeepLinkService.stream.listen(_handleDeepLink);
+    // Ссылка, с которой запустили приложение, обрабатывается после
+    // первого кадра — к этому моменту навигатор уже готов.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final pending = DeepLinkService.consumePending();
+      if (pending != null && mounted) _handleDeepLink(pending);
+    });
+  }
+
+  Future<void> _handleDeepLink(DeepLinkTarget target) async {
+    if (!mounted) return;
+    try {
+      switch (target.type) {
+        case DeepLinkType.track:
+          final id = int.tryParse(target.value ?? '');
+          if (id == null) return;
+          final track = await _apiService.getTrack(id);
+          if (!mounted) return;
+          await widget.audioHandler.playSingleTrack(track);
+          if (!mounted) return;
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => NowPlayingScreen(audioHandler: widget.audioHandler),
+            ),
+          );
+          break;
+        case DeepLinkType.album:
+          final raw = target.value;
+          if (raw == null) return;
+          final albumId = int.tryParse(raw) ?? raw;
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => AlbumDetailScreen(
+                albumId: albumId,
+                audioHandler: widget.audioHandler,
+              ),
+            ),
+          );
+          break;
+        case DeepLinkType.artist:
+          final name = target.value;
+          if (name == null || name.isEmpty) return;
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => ArtistDetailScreen(
+                artistName: name,
+                audioHandler: widget.audioHandler,
+              ),
+            ),
+          );
+          break;
+        case DeepLinkType.playlist:
+          final id = int.tryParse(target.value ?? '');
+          if (id == null) return;
+          final playlist = await _apiService.getPlaylist(id);
+          if (!mounted) return;
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => PlaylistDetailScreen(
+                playlist: playlist,
+                audioHandler: widget.audioHandler,
+              ),
+            ),
+          );
+          break;
+        case DeepLinkType.user:
+          final id = int.tryParse(target.value ?? '');
+          if (id == null) return;
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => UserProfileScreen(
+                userId: id,
+                audioHandler: widget.audioHandler,
+              ),
+            ),
+          );
+          break;
+        case DeepLinkType.liked:
+          _goToTab(3);
+          break;
+        case DeepLinkType.library:
+          _goToTab(2);
+          final tab = target.extra;
+          if (tab != null) {
+            const map = {
+              'tracks': 0,
+              'playlists': 1,
+              'albums': 2,
+              'artists': 3,
+              'history': 4,
+            };
+            final filter = map[tab];
+            if (filter != null) _setLibraryFilter(filter);
+          }
+          break;
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.bg2,
+          behavior: SnackBarBehavior.floating,
+          content: Text(
+            e is ApiException ? e.message : 'Не удалось открыть ссылку.',
+            style: const TextStyle(color: Colors.white, fontSize: 13),
+          ),
+        ),
+      );
+    }
+  }
+
+  /// Переключает нижнюю панель на нужный раздел.
+  void _goToTab(int idx) {
+    _setNavIndex(idx);
+    if (_pageController.hasClients) {
+      _pageController.animateToPage(
+        idx,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  /// Восстанавливает выбранный раздел и под-табы после перезапуска.
+  ///
+  /// `PageController` создаётся синхронно с `initialPage: 0`, поэтому
+  /// после чтения prefs перескакиваем на нужную страницу через
+  /// `jumpToPage` — без анимации, чтобы не мигало.
+  Future<void> _restoreNavState() async {
+    final state = await NavStateService.load();
+    if (!mounted) return;
+    _currentNavIndex = state.navIndex;
+    _navIndexNotifier.value = state.navIndex;
+    setState(() {
+      _libraryFilterIndex = state.libraryFilter;
+      _searchSourceIndex = state.searchSource;
+      _kentySubTab = state.kentySubTab;
+      _albumsScopeIndex = state.albumsScope;
+      _artistsScopeIndex = state.artistsScope;
+    });
+    if (_pageController.hasClients) {
+      _pageController.jumpToPage(state.navIndex);
+    } else {
+      // Первый кадр ещё не отрисован — дождёмся его.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _pageController.hasClients) {
+          _pageController.jumpToPage(state.navIndex);
+        }
+      });
+    }
+  }
+
+  // --- Персистентность навигации -------------------------------------------
+  // Каждый сеттер меняет состояние и «выстреливает» запись в prefs.
+  // Запись не ждём: навигация не должна зависать на диске.
+
+  void _setNavIndex(int idx) {
+    if (_currentNavIndex == idx) return;
+    _currentNavIndex = idx;
+    // E5: без setState — перестраиваются только подписчики нотификатора.
+    _navIndexNotifier.value = idx;
+    NavStateService.saveNavIndex(idx);
+  }
+
+  void _setLibraryFilter(int idx) {
+    if (_libraryFilterIndex == idx) return;
+    setState(() => _libraryFilterIndex = idx);
+    NavStateService.saveLibraryFilter(idx);
+  }
+
+  void _setSearchSource(int idx) {
+    if (_searchSourceIndex == idx) return;
+    setState(() => _searchSourceIndex = idx);
+    NavStateService.saveSearchSource(idx);
+  }
+
+  void _setKentySubTab(int idx) {
+    if (_kentySubTab == idx) return;
+    setState(() => _kentySubTab = idx);
+    NavStateService.saveKentySubTab(idx);
+  }
+
+  void _setAlbumsScope(int idx) {
+    if (_albumsScopeIndex == idx) return;
+    setState(() => _albumsScopeIndex = idx);
+    NavStateService.saveAlbumsScope(idx);
+  }
+
+  void _setArtistsScope(int idx) {
+    if (_artistsScopeIndex == idx) return;
+    setState(() => _artistsScopeIndex = idx);
+    NavStateService.saveArtistsScope(idx);
   }
 
   Future<void> _checkNotificationPermissionStatus() async {
@@ -157,39 +405,63 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _deepLinkSub?.cancel();
     _searchDebounce?.cancel();
     _kentySearchDebounce?.cancel();
     _globalScrollController.dispose();
     _serverSearchScrollController.dispose();
+    _libraryScrollController.dispose();
+    _likedScrollController.dispose();
+    _artistsScrollController.dispose();
     _pageController.dispose();
     _searchController.dispose();
+    _navIndexNotifier.dispose();
     _kentySearchController.dispose();
+    _librarySearchController.dispose();
+    _favoritesSearchController.dispose();
     super.dispose();
   }
 
-  Future<void> _loadAllData() async {
+  /// [forceRefresh] = true при pull-to-refresh: игнорируем TTL-кеш списков.
+  Future<void> _loadAllData({bool forceRefresh = false}) async {
     setState(() {
       _isLoading = true;
       _errorMessage = null;
     });
 
     try {
-      // 1. Быстро загружаем первую страницу каждого источника для мгновенного отклика
+      // 1. Быстро загружаем ПЕРВУЮ страницу каждого источника для мгновенного отклика.
+      // Остальные страницы библиотеки и лайков догружаются лениво при прокрутке
+      // (см. _onLibraryScroll / _onLikedScroll) — раньше приложение жадно
+      // выкачивало все 1000+ треков сразу, что било по трафику и памяти.
+      // Плейлисты — второстепенный блок: их сбой не должен ронять весь главный экран.
       final results = await Future.wait([
         _apiService.getLibraryTracksPage(page: 1, perPage: 100),
-        _apiService.getHistoryTracks(),
+        _apiService.getHistoryTracks(forceRefresh: forceRefresh),
         _apiService.getGlobalTracksPage(page: 1, perPage: 100),
-        _apiService.getPlaylists(),
-        _apiService.getGlobalUsers(),
+        _apiService
+            .getPlaylists(forceRefresh: forceRefresh)
+            .catchError((_) => <Playlist>[]),
+        _apiService.getGlobalUsers(forceRefresh: forceRefresh),
+        _apiService.getLikedTracksPage(page: 1, perPage: 100),
       ]);
 
       final firstLib = results[0] as PagedTracks;
       final firstGlobal = results[2] as PagedTracks;
+      final firstLiked = results[5] as PagedTracks;
 
       if (mounted) {
         setState(() {
           _allTracks = List.from(firstLib.items);
           _totalLibraryTracks = firstLib.total;
+          _libraryTracksPage = 1;
+          _hasMoreLibrary = firstLib.hasMore;
+
+          _likedTracks = List.from(firstLiked.items);
+          _likedTracksTotal = firstLiked.total;
+          _likedTracksPage = 1;
+          _hasMoreLiked = firstLiked.hasMore;
+
           _historyTracks = results[1] as List<Track>;
           _globalTracks = List.from(firstGlobal.items);
           _globalTracksTotal = firstGlobal.total;
@@ -201,21 +473,30 @@ class _HomeScreenState extends State<HomeScreen> {
         });
       }
 
-      // 2. В фоне выкачиваем все остальные страницы библиотеки (до 1000+ треков) и лайков
-      _loadAllRemainingPages();
-
-      // 3. Загружаем социалку («Кенты»), теги и рекомендации
+      // 2. Загружаем социалку («Кенты»), теги и рекомендации
       _loadSocialData();
       _loadTagsAndRecommendations();
       _loadRecentSearches();
     } catch (e) {
       if (mounted) {
         setState(() {
-          _errorMessage = e.toString().replaceFirst('Exception: ', '');
+          _errorMessage = apiErrorMessage(e);
           _isLoading = false;
         });
       }
     }
+  }
+
+  /// Единая точка показа ошибок действий (подписки, отписки и т.п.).
+  void _showActionError(Object error) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(apiErrorMessage(error)),
+        backgroundColor: Colors.redAccent,
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   // --- Социальные данные («Кенты») ---
@@ -285,20 +566,74 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  /// Первая страница артистов обоих каталогов.
+  ///
+  /// Раньше здесь запрашивалось сразу 150 записей и на этом список
+  /// обрывался — из-за этого «карточки артистов прогружаются не полностью».
+  /// Теперь берём первую страницу, а остальное догружаем при прокрутке.
   Future<void> _loadArtists() async {
     setState(() => _isLoadingArtists = true);
     try {
-      final libArt = await _apiService.getArtists(scope: 'library');
-      final globArt = await _apiService.getArtists(scope: 'global');
+      final results = await Future.wait([
+        _apiService.getArtistsPage(scope: 'library', limit: 100, offset: 0),
+        _apiService.getArtistsPage(scope: 'global', limit: 100, offset: 0),
+      ]);
+      final libPage = results[0];
+      final globPage = results[1];
       if (mounted) {
         setState(() {
-          _libraryArtists = libArt;
-          _globalArtists = globArt;
+          _libraryArtists = List<Artist>.from(libPage.items);
+          _libraryArtistsTotal = libPage.total;
+          _globalArtists = List<Artist>.from(globPage.items);
+          _globalArtistsTotal = globPage.total;
           _isLoadingArtists = false;
         });
       }
-    } catch (_) {
+    } catch (e) {
+      debugPrint('[HomeScreen] Не удалось загрузить артистов: $e');
       if (mounted) setState(() => _isLoadingArtists = false);
+    }
+  }
+
+  void _onArtistsScroll() {
+    if (_artistsScrollController.hasClients &&
+        _artistsScrollController.position.pixels >=
+            _artistsScrollController.position.maxScrollExtent - 400) {
+      _loadMoreArtists();
+    }
+  }
+
+  Future<void> _loadMoreArtists() async {
+    if (_isLoadingMoreArtists) return;
+    final bool isGlobal = _artistsScopeIndex == 1;
+    final List<Artist> current = isGlobal ? _globalArtists : _libraryArtists;
+    final int total = isGlobal ? _globalArtistsTotal : _libraryArtistsTotal;
+    if (current.length >= total) return;
+
+    setState(() => _isLoadingMoreArtists = true);
+    try {
+      final page = await _apiService.getArtistsPage(
+        scope: isGlobal ? 'global' : 'library',
+        limit: 100,
+        offset: current.length,
+      );
+      if (mounted) {
+        setState(() {
+          final existing = current.map((a) => a.name).toSet();
+          final newItems = page.items.where((a) => !existing.contains(a.name)).toList();
+          if (isGlobal) {
+            _globalArtists.addAll(newItems);
+            _globalArtistsTotal = page.total;
+          } else {
+            _libraryArtists.addAll(newItems);
+            _libraryArtistsTotal = page.total;
+          }
+        });
+      }
+    } catch (e) {
+      debugPrint('[HomeScreen] Не удалось догрузить артистов: $e');
+    } finally {
+      if (mounted) setState(() => _isLoadingMoreArtists = false);
     }
   }
 
@@ -308,11 +643,14 @@ class _HomeScreenState extends State<HomeScreen> {
       final tagsFuture = _apiService.getTags();
       final popFuture = _apiService.getGlobalPopular(limit: 15);
       final recFuture = _apiService.getGlobalRecent(limit: 15);
+      // D9: жанры грузим параллельно с тегами.
+      final genresFuture = _apiService.getGenres(scope: 'global');
 
       final res = await Future.wait([
         tagsFuture.catchError((_) => <MusicTag>[]),
         popFuture.catchError((_) => <Track>[]),
         recFuture.catchError((_) => <Track>[]),
+        genresFuture.catchError((_) => <String>[]),
       ]);
 
       if (mounted) {
@@ -320,6 +658,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _searchTags = res[0] as List<MusicTag>;
           _popularTracks = res[1] as List<Track>;
           _recentTracks = res[2] as List<Track>;
+          _searchGenres = res[3] as List<String>;
         });
       }
     } catch (_) {}
@@ -366,33 +705,127 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (_) {}
   }
 
-  void _loadAllRemainingPages() {
-    _apiService.getAllLibraryTracks(
-      onProgress: (currentLoaded, total) {
-        if (mounted) {
-          setState(() {
-            _allTracks = currentLoaded;
-            _totalLibraryTracks = total;
-          });
-        }
-      },
-    );
+  // --- Ленивая подгрузка библиотеки и любимых (вместо жадной выкачки всего) ---
 
-    _apiService.getAllLikedTracks(
-      onProgress: (currentLoaded, total) {
-        if (mounted) {
-          setState(() {
-            _likedTracks = currentLoaded;
-          });
-        }
-      },
-    );
+  void _onLibraryScroll() {
+    if (_libraryScrollController.hasClients &&
+        _libraryScrollController.position.pixels >=
+            _libraryScrollController.position.maxScrollExtent - 400) {
+      _loadMoreLibraryTracks();
+    }
+  }
+
+  Future<void> _loadMoreLibraryTracks() async {
+    if (_isLoadingMoreLibrary || !_hasMoreLibrary) return;
+    setState(() => _isLoadingMoreLibrary = true);
+    try {
+      final nextPage = _libraryTracksPage + 1;
+      final paged = await _apiService.getLibraryTracksPage(page: nextPage, perPage: 100);
+      if (mounted) {
+        setState(() {
+          _libraryTracksPage = nextPage;
+          _totalLibraryTracks = paged.total;
+          _hasMoreLibrary = paged.hasMore;
+          final existingIds = _allTracks.map((t) => t.id).toSet();
+          final newItems = paged.items.where((t) => !existingIds.contains(t.id)).toList();
+          _allTracks.addAll(newItems);
+        });
+      }
+    } catch (e) {
+      debugPrint('[HomeScreen] Не удалось догрузить библиотеку: $e');
+    } finally {
+      if (mounted) setState(() => _isLoadingMoreLibrary = false);
+    }
+  }
+
+  void _onLikedScroll() {
+    if (_likedScrollController.hasClients &&
+        _likedScrollController.position.pixels >=
+            _likedScrollController.position.maxScrollExtent - 400) {
+      _loadMoreLikedTracks();
+    }
+  }
+
+  Future<void> _loadMoreLikedTracks() async {
+    if (_isLoadingMoreLiked || !_hasMoreLiked) return;
+    setState(() => _isLoadingMoreLiked = true);
+    try {
+      final nextPage = _likedTracksPage + 1;
+      final paged = await _apiService.getLikedTracksPage(page: nextPage, perPage: 100);
+      if (mounted) {
+        setState(() {
+          _likedTracksPage = nextPage;
+          _likedTracksTotal = paged.total;
+          _hasMoreLiked = paged.hasMore;
+          final existingIds = _likedTracks.map((t) => t.id).toSet();
+          final newItems = paged.items.where((t) => !existingIds.contains(t.id)).toList();
+          _likedTracks.addAll(newItems);
+        });
+      }
+    } catch (e) {
+      debugPrint('[HomeScreen] Не удалось догрузить любимые треки: $e');
+    } finally {
+      if (mounted) setState(() => _isLoadingMoreLiked = false);
+    }
   }
 
   List<Track> _filterList(List<Track> list, String query) {
     if (query.isEmpty) return list;
     final q = query.toLowerCase();
     return list.where((t) => t.title.toLowerCase().contains(q) || t.artist.toLowerCase().contains(q)).toList();
+  }
+
+  List<Album> _filterAlbums(List<Album> list, String query) {
+    if (query.isEmpty) return list;
+    final q = query.toLowerCase();
+    return list
+        .where((a) => a.title.toLowerCase().contains(q) || a.artist.toLowerCase().contains(q))
+        .toList();
+  }
+
+  List<Artist> _filterArtists(List<Artist> list, String query) {
+    if (query.isEmpty) return list;
+    final q = query.toLowerCase();
+    return list.where((a) => a.name.toLowerCase().contains(q)).toList();
+  }
+
+  /// Компактное поле поиска внутри раздела (Библиотека, Любимые).
+  ///
+  /// Отдельный виджет, а не `SearchBar`, чтобы не тянуть лишнюю высоту
+  /// и сохранить единый вид с остальными полями ввода приложения.
+  Widget _buildSectionSearchField({
+    required TextEditingController controller,
+    required String hint,
+    required ValueChanged<String> onChanged,
+  }) {
+    return TextField(
+      controller: controller,
+      onChanged: onChanged,
+      textInputAction: TextInputAction.search,
+      style: const TextStyle(color: AppTheme.textPrimary, fontSize: 14),
+      decoration: InputDecoration(
+        isDense: true,
+        hintText: hint,
+        hintStyle: const TextStyle(color: AppTheme.textMuted, fontSize: 13),
+        prefixIcon: const Icon(Icons.search_rounded, color: AppTheme.accentLight, size: 20),
+        suffixIcon: controller.text.isEmpty
+            ? null
+            : IconButton(
+                icon: const Icon(Icons.clear_rounded, color: AppTheme.textMuted, size: 18),
+                onPressed: () {
+                  controller.clear();
+                  onChanged('');
+                },
+              ),
+        filled: true,
+        fillColor: AppTheme.bg2,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: BorderSide.none,
+        ),
+      ),
+    );
   }
 
   /// Запуск случайного микса из всех 4800+ треков на сайте (Шафл по сайту)
@@ -740,12 +1173,24 @@ class _HomeScreenState extends State<HomeScreen> {
       _showUpdateDialog(update);
     } else if (manual) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('У вас установлена последняя версия AuxBass (v1.0.0)'),
+        SnackBar(
+          content: Text(
+            'У вас установлена последняя версия AuxBass '
+            '(v${UpdateService.currentVersion})',
+          ),
           backgroundColor: AppTheme.bg2,
         ),
       );
     }
+  }
+
+  /// Приветствие по времени суток вместо хардкод-плейсхолдера.
+  String _greetingLine() {
+    final hour = DateTime.now().hour;
+    if (hour >= 5 && hour < 12) return 'Доброе утро — самое время послушать что-то новое';
+    if (hour >= 12 && hour < 18) return 'Добрый день — что включим сегодня?';
+    if (hour >= 18 && hour < 23) return 'Добрый вечер — отличное время для музыки';
+    return 'Доброй ночи — тихие треки для позднего вечера';
   }
 
   void _showUpdateDialog(UpdateInfo update) {
@@ -854,7 +1299,10 @@ class _HomeScreenState extends State<HomeScreen> {
     return Scaffold(
       backgroundColor: AppTheme.bg0,
       appBar: AppBar(
-        title: Text(_getTabTitle()),
+        title: ValueListenableBuilder<int>(
+          valueListenable: _navIndexNotifier,
+          builder: (context, idx, _) => Text(_getTabTitle(idx)),
+        ),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh_rounded, color: AppTheme.textSecondary),
@@ -944,6 +1392,8 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       body: Column(
         children: [
+          // G8: офлайн-баннер над всем контентом.
+          const OfflineBanner(),
           Expanded(
             child: _isLoading
                 ? const Center(child: CircularProgressIndicator(valueColor: AlwaysStoppedAnimation(AppTheme.accent)))
@@ -951,7 +1401,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? _buildErrorView()
                     : PageView(
                         controller: _pageController,
-                        onPageChanged: (idx) => setState(() => _currentNavIndex = idx),
+                        onPageChanged: _setNavIndex,
                         children: [
                           KeepAlivePage(child: _buildHomeTab()),
                           KeepAlivePage(child: _buildSearchTab()),
@@ -987,12 +1437,14 @@ class _HomeScreenState extends State<HomeScreen> {
             );
           }),
         ),
-        child: NavigationBar(
+        child: ValueListenableBuilder<int>(
+          valueListenable: _navIndexNotifier,
+          builder: (context, navIndex, _) => NavigationBar(
           backgroundColor: AppTheme.bg1,
           elevation: 0,
-          selectedIndex: _currentNavIndex,
+          selectedIndex: navIndex,
           onDestinationSelected: (idx) {
-            setState(() => _currentNavIndex = idx);
+            _setNavIndex(idx);
             _pageController.animateToPage(
               idx,
               duration: const Duration(milliseconds: 300),
@@ -1026,13 +1478,14 @@ class _HomeScreenState extends State<HomeScreen> {
               label: 'Кенты',
             ),
           ],
+          ),
         ),
       ),
     );
   }
 
-  String _getTabTitle() {
-    switch (_currentNavIndex) {
+  String _getTabTitle(int idx) {
+    switch (idx) {
       case 0:
         return 'Главная';
       case 1:
@@ -1071,7 +1524,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return RefreshIndicator(
       color: AppTheme.accent,
       backgroundColor: AppTheme.bg2,
-      onRefresh: _loadAllData,
+      onRefresh: () => _loadAllData(forceRefresh: true),
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
@@ -1097,9 +1550,9 @@ class _HomeScreenState extends State<HomeScreen> {
                         style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: AppTheme.textPrimary),
                       ),
                       const SizedBox(height: 6),
-                      const Text(
-                        'всем привет я ауе',
-                        style: TextStyle(fontSize: 13, color: AppTheme.textSecondary),
+                      Text(
+                        _greetingLine(),
+                        style: const TextStyle(fontSize: 13, color: AppTheme.textSecondary),
                       ),
                     ],
                   ),
@@ -1198,15 +1651,19 @@ class _HomeScreenState extends State<HomeScreen> {
             const Text('Треки загружаются...', style: TextStyle(color: AppTheme.textMuted))
           else
             ..._globalTracks.take(8).map((track) {
-              return ValueListenableBuilder<Track?>(
-                valueListenable: widget.audioHandler.currentTrackNotifier,
-                builder: (context, current, _) {
+              return TrackPlayingBuilder(
+                currentTrack: widget.audioHandler.currentTrackNotifier,
+                trackId: track.id,
+                builder: (context, isPlaying) {
                   return TrackTile(
                     track: track,
-                    isPlaying: current?.id == track.id,
+                    isPlaying: isPlaying,
                     audioHandler: widget.audioHandler,
                     onTap: () {
-                      widget.audioHandler.playTrackList(_globalTracks, _globalTracks.indexOf(track));
+                      widget.audioHandler.playTrackList(
+                        _globalTracks,
+                        _globalTracks.indexWhere((t) => t.id == track.id),
+                      );
                     },
                   );
                 },
@@ -1219,15 +1676,19 @@ class _HomeScreenState extends State<HomeScreen> {
             const Text('Недавно слушали', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.textPrimary)),
             const SizedBox(height: 12),
             ..._historyTracks.take(5).map((track) {
-              return ValueListenableBuilder<Track?>(
-                valueListenable: widget.audioHandler.currentTrackNotifier,
-                builder: (context, current, _) {
+              return TrackPlayingBuilder(
+                currentTrack: widget.audioHandler.currentTrackNotifier,
+                trackId: track.id,
+                builder: (context, isPlaying) {
                   return TrackTile(
                     track: track,
-                    isPlaying: current?.id == track.id,
+                    isPlaying: isPlaying,
                     audioHandler: widget.audioHandler,
                     onTap: () {
-                      widget.audioHandler.playTrackList(_historyTracks, _historyTracks.indexOf(track));
+                      widget.audioHandler.playTrackList(
+                        _historyTracks,
+                        _historyTracks.indexWhere((t) => t.id == track.id),
+                      );
                     },
                   );
                 },
@@ -1301,14 +1762,14 @@ class _HomeScreenState extends State<HomeScreen> {
               _buildCategoryChip(
                 label: 'Мои треки (${_allTracks.length})',
                 isSelected: _searchSourceIndex == 0,
-                onSelected: () => setState(() => _searchSourceIndex = 0),
+                onSelected: () => _setSearchSource(0),
               ),
               const SizedBox(width: 8),
               _buildCategoryChip(
                 label: 'Треки на сайте (${_globalTracksTotal > 0 ? _globalTracksTotal : "4800+"})',
                 isSelected: _searchSourceIndex == 1,
                 onSelected: () {
-                  setState(() => _searchSourceIndex = 1);
+                  _setSearchSource(1);
                   if (_searchQuery.isNotEmpty && _serverSearchResults.isEmpty) {
                     _performServerSearch(_searchQuery);
                   }
@@ -1317,6 +1778,47 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
         ),
+
+        // D9: жанры из библиотеки/сайта — отдельный ряд чипов.
+        if (_searchGenres.isNotEmpty)
+          Container(
+            height: 40,
+            margin: const EdgeInsets.only(top: 6, bottom: 2),
+            child: ListView.builder(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              scrollDirection: Axis.horizontal,
+              itemCount: _searchGenres.length,
+              itemBuilder: (context, idx) {
+                final genre = _searchGenres[idx];
+                final isSelected = _searchQuery.toLowerCase() == genre.toLowerCase();
+                return Padding(
+                  padding: const EdgeInsets.only(right: 6.0),
+                  child: ActionChip(
+                    avatar: Icon(
+                      Icons.category_rounded,
+                      size: 15,
+                      color: isSelected ? AppTheme.accentText : AppTheme.textMuted,
+                    ),
+                    label: Text(genre),
+                    labelStyle: TextStyle(
+                      fontSize: 12,
+                      fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                      color: isSelected ? AppTheme.accentText : AppTheme.textPrimary,
+                    ),
+                    backgroundColor: isSelected ? AppTheme.accent : AppTheme.bg2,
+                    side: BorderSide(color: isSelected ? AppTheme.accent : AppTheme.bg4),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    onPressed: () {
+                      _searchController.text = genre;
+                      setState(() => _searchQuery = genre);
+                      _setSearchSource(1);
+                      _performServerSearch(genre);
+                    },
+                  ),
+                );
+              },
+            ),
+          ),
 
         // Популярные теги и стили (#phonk, #lo-fi, #dnb и т.д.)
         if (_searchTags.isNotEmpty)
@@ -1345,10 +1847,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                     onPressed: () {
                       _searchController.text = tag.name;
-                      setState(() {
-                        _searchQuery = tag.name;
-                        _searchSourceIndex = 1; // Автоматически переключаем на поиск по сайту
-                      });
+                      setState(() => _searchQuery = tag.name);
+                      // Автоматически переключаем на поиск по сайту
+                      _setSearchSource(1);
                       _performServerSearch(tag.name);
                     },
                   ),
@@ -1381,10 +1882,8 @@ class _HomeScreenState extends State<HomeScreen> {
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                             onPressed: () {
                               _searchController.text = term;
-                              setState(() {
-                                _searchQuery = term;
-                                _searchSourceIndex = 1;
-                              });
+                              setState(() => _searchQuery = term);
+                              _setSearchSource(1);
                               _performServerSearch(term);
                             },
                             onDeleted: () => _removeRecentSearch(term),
@@ -1418,7 +1917,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// Локальный поиск по сохранённым трекам пользователя
   Widget _buildLocalSearchBody() {
-    final myTracks = {..._allTracks, ..._likedTracks, ..._historyTracks}.toList();
+    // Дедуп по id: один и тот же трек из разных списков не должен дублироваться
+    // (у Track нет переопределённых ==/hashCode, поэтому Set дедупил по идентичности).
+    final byId = <int, Track>{};
+    for (final t in [..._allTracks, ..._likedTracks, ..._historyTracks]) {
+      byId.putIfAbsent(t.id, () => t);
+    }
+    final myTracks = byId.values.toList();
     final results = _filterList(myTracks, _searchQuery);
 
     if (_searchQuery.isEmpty) {
@@ -1453,21 +1958,20 @@ class _HomeScreenState extends State<HomeScreen> {
               style: const TextStyle(fontSize: 13, color: AppTheme.textMuted)),
         ),
         Expanded(
-          child: ValueListenableBuilder<Track?>(
-            valueListenable: widget.audioHandler.currentTrackNotifier,
-            builder: (context, current, _) {
-              return ListView.builder(
-                itemExtent: 66.0,
-                itemCount: results.length,
-                itemBuilder: (context, i) {
-                  final track = results[i];
-                  return TrackTile(
-                    track: track,
-                    isPlaying: current?.id == track.id,
-                    audioHandler: widget.audioHandler,
-                    onTap: () => widget.audioHandler.playTrackList(results, i),
-                  );
-                },
+          child: ListView.builder(
+            itemExtent: 66.0,
+            itemCount: results.length,
+            itemBuilder: (context, i) {
+              final track = results[i];
+              return TrackPlayingBuilder(
+                currentTrack: widget.audioHandler.currentTrackNotifier,
+                trackId: track.id,
+                builder: (context, isPlaying) => TrackTile(
+                  track: track,
+                  isPlaying: isPlaying,
+                  audioHandler: widget.audioHandler,
+                  onTap: () => widget.audioHandler.playTrackList(results, i),
+                ),
               );
             },
           ),
@@ -1481,6 +1985,7 @@ class _HomeScreenState extends State<HomeScreen> {
     // 1. Если поисковый запрос пустой: показываем кнопку Шафла по сайту, популярное, новинки и каталог
     if (_searchQuery.isEmpty) {
       return CustomScrollView(
+        key: const PageStorageKey<String>('home_global_scroll'),
         controller: _globalScrollController,
         slivers: [
           SliverToBoxAdapter(
@@ -1612,12 +2117,13 @@ class _HomeScreenState extends State<HomeScreen> {
             delegate: SliverChildBuilderDelegate(
               (context, i) {
                 final track = _globalTracks[i];
-                return ValueListenableBuilder<Track?>(
-                  valueListenable: widget.audioHandler.currentTrackNotifier,
-                  builder: (context, current, _) {
+                return TrackPlayingBuilder(
+                  currentTrack: widget.audioHandler.currentTrackNotifier,
+                  trackId: track.id,
+                  builder: (context, isPlaying) {
                     return TrackTile(
                       track: track,
-                      isPlaying: current?.id == track.id,
+                      isPlaying: isPlaying,
                       audioHandler: widget.audioHandler,
                       onTap: () {
                         widget.audioHandler.playTrackList(_globalTracks, i);
@@ -1693,34 +2199,34 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
         Expanded(
-          child: ValueListenableBuilder<Track?>(
-            valueListenable: widget.audioHandler.currentTrackNotifier,
-            builder: (context, current, _) {
-              return ListView.builder(
-                controller: _serverSearchScrollController,
-                itemExtent: 66.0,
-                itemCount: _serverSearchResults.length + (_isLoadingMoreServerSearch ? 1 : 0),
-                itemBuilder: (context, i) {
-                  if (i == _serverSearchResults.length) {
-                    return const Center(
-                      child: Padding(
-                        padding: EdgeInsets.all(16.0),
-                        child: SizedBox(
-                          width: 24,
-                          height: 24,
-                          child: CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation(AppTheme.accent)),
-                        ),
-                      ),
-                    );
-                  }
-                  final track = _serverSearchResults[i];
-                  return TrackTile(
-                    track: track,
-                    isPlaying: current?.id == track.id,
-                    audioHandler: widget.audioHandler,
-                    onTap: () => widget.audioHandler.playTrackList(_serverSearchResults, i),
-                  );
-                },
+          child: ListView.builder(
+            key: const PageStorageKey<String>('home_server_search_scroll'),
+            controller: _serverSearchScrollController,
+            itemExtent: 66.0,
+            itemCount: _serverSearchResults.length + (_isLoadingMoreServerSearch ? 1 : 0),
+            itemBuilder: (context, i) {
+              if (i == _serverSearchResults.length) {
+                return const Center(
+                  child: Padding(
+                    padding: EdgeInsets.all(16.0),
+                    child: SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation(AppTheme.accent)),
+                    ),
+                  ),
+                );
+              }
+              final track = _serverSearchResults[i];
+              return TrackPlayingBuilder(
+                currentTrack: widget.audioHandler.currentTrackNotifier,
+                trackId: track.id,
+                builder: (context, isPlaying) => TrackTile(
+                  track: track,
+                  isPlaying: isPlaying,
+                  audioHandler: widget.audioHandler,
+                  onTap: () => widget.audioHandler.playTrackList(_serverSearchResults, i),
+                ),
               );
             },
           ),
@@ -1835,20 +2341,20 @@ class _HomeScreenState extends State<HomeScreen> {
                       ? 'Все треки (${_allTracks.length}/$_totalLibraryTracks...)'
                       : 'Все треки (${_allTracks.length})',
                   isSelected: _libraryFilterIndex == 0,
-                  onSelected: () => setState(() => _libraryFilterIndex = 0),
+                  onSelected: () => _setLibraryFilter(0),
                 ),
                 const SizedBox(width: 8),
                 _buildCategoryChip(
                   label: 'Плейлисты (${_playlists.length})',
                   isSelected: _libraryFilterIndex == 1,
-                  onSelected: () => setState(() => _libraryFilterIndex = 1),
+                  onSelected: () => _setLibraryFilter(1),
                 ),
                 const SizedBox(width: 8),
                 _buildCategoryChip(
                   label: 'Альбомы (${_albumsScopeIndex == 0 ? _libraryAlbums.length : _globalAlbums.length})',
                   isSelected: _libraryFilterIndex == 2,
                   onSelected: () {
-                    setState(() => _libraryFilterIndex = 2);
+                    _setLibraryFilter(2);
                     if (_libraryAlbums.isEmpty && _globalAlbums.isEmpty) _loadAlbums();
                   },
                 ),
@@ -1857,7 +2363,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   label: 'Артисты (${_artistsScopeIndex == 0 ? _libraryArtists.length : _globalArtists.length})',
                   isSelected: _libraryFilterIndex == 3,
                   onSelected: () {
-                    setState(() => _libraryFilterIndex = 3);
+                    _setLibraryFilter(3);
                     if (_libraryArtists.isEmpty && _globalArtists.isEmpty) _loadArtists();
                   },
                 ),
@@ -1865,24 +2371,51 @@ class _HomeScreenState extends State<HomeScreen> {
                 _buildCategoryChip(
                   label: 'История (${_historyTracks.length})',
                   isSelected: _libraryFilterIndex == 4,
-                  onSelected: () => setState(() => _libraryFilterIndex = 4),
+                  onSelected: () => _setLibraryFilter(4),
                 ),
               ],
             ),
           ),
         ),
 
+        // Поиск внутри раздела (жалоба #2). Поле показываем только там,
+        // где есть что фильтровать: треки, альбомы, артисты, история.
+        if (_libraryFilterIndex != 1)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            child: _buildSectionSearchField(
+              controller: _librarySearchController,
+              hint: _libraryFilterIndex == 2
+                  ? 'Поиск альбома или артиста...'
+                  : _libraryFilterIndex == 3
+                      ? 'Поиск артиста...'
+                      : 'Поиск трека или артиста...',
+              onChanged: (val) => setState(() => _librarySearchQuery = val.trim()),
+            ),
+          ),
+
         // Контент подкатегории
         Expanded(
           child: _libraryFilterIndex == 0
-              ? _buildLibraryTracksList(_allTracks, 'В библиотеке пока нет треков')
+              ? _buildLibraryTracksList(
+                  _filterList(_allTracks, _librarySearchQuery),
+                  _librarySearchQuery.isEmpty
+                      ? 'В библиотеке пока нет треков'
+                      : 'Ничего не найдено по запросу «$_librarySearchQuery»',
+                  lazy: _librarySearchQuery.isEmpty,
+                )
               : _libraryFilterIndex == 1
                   ? _buildPlaylistsView()
                   : _libraryFilterIndex == 2
                       ? _buildAlbumsView()
                       : _libraryFilterIndex == 3
                           ? _buildArtistsView()
-                          : _buildLibraryTracksList(_historyTracks, 'История прослушиваний пуста'),
+                          : _buildLibraryTracksList(
+                              _filterList(_historyTracks, _librarySearchQuery),
+                              _librarySearchQuery.isEmpty
+                                  ? 'История прослушиваний пуста'
+                                  : 'Ничего не найдено по запросу «$_librarySearchQuery»',
+                            ),
         ),
       ],
     );
@@ -1890,7 +2423,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// Вкладка Альбомы (В медиатеке / На сайте)
   Widget _buildAlbumsView() {
-    final albums = _albumsScopeIndex == 0 ? _libraryAlbums : _globalAlbums;
+    final all = _albumsScopeIndex == 0 ? _libraryAlbums : _globalAlbums;
+    final albums = _filterAlbums(all, _librarySearchQuery);
     return Column(
       children: [
         Padding(
@@ -1901,7 +2435,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 label: 'В медиатеке (${_libraryAlbums.length})',
                 isSelected: _albumsScopeIndex == 0,
                 onSelected: () {
-                  setState(() => _albumsScopeIndex = 0);
+                  _setAlbumsScope(0);
                   if (_libraryAlbums.isEmpty) _loadAlbums();
                 },
               ),
@@ -1910,7 +2444,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 label: 'Все на сайте (${_globalAlbums.length})',
                 isSelected: _albumsScopeIndex == 1,
                 onSelected: () {
-                  setState(() => _albumsScopeIndex = 1);
+                  _setAlbumsScope(1);
                   if (_globalAlbums.isEmpty) _loadAlbums();
                 },
               ),
@@ -1919,7 +2453,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         Expanded(
           child: _isLoadingAlbums && albums.isEmpty
-              ? const Center(child: CircularProgressIndicator(color: AppTheme.accent))
+              ? _buildAlbumSkeletonGrid()
               : albums.isEmpty
                   ? Center(
                       child: Column(
@@ -1927,12 +2461,19 @@ class _HomeScreenState extends State<HomeScreen> {
                         children: [
                           const Icon(Icons.album_outlined, size: 54, color: AppTheme.textMuted),
                           const SizedBox(height: 12),
-                          const Text('Альбомов пока нет', style: TextStyle(color: AppTheme.textMuted)),
-                          const SizedBox(height: 12),
-                          FilledButton.tonal(
-                            onPressed: _loadAlbums,
-                            child: const Text('Загрузить альбомы'),
+                          Text(
+                            _librarySearchQuery.isEmpty
+                                ? 'Альбомов пока нет'
+                                : 'Ничего не найдено по запросу «$_librarySearchQuery»',
+                            style: const TextStyle(color: AppTheme.textMuted),
                           ),
+                          if (_librarySearchQuery.isEmpty) ...[
+                            const SizedBox(height: 12),
+                            FilledButton.tonal(
+                              onPressed: _loadAlbums,
+                              child: const Text('Загрузить альбомы'),
+                            ),
+                          ],
                         ],
                       ),
                     )
@@ -1958,6 +2499,14 @@ class _HomeScreenState extends State<HomeScreen> {
                                   audioHandler: widget.audioHandler,
                                 ),
                               ),
+                            );
+                          },
+                          onLongPress: () {
+                            HapticFeedback.mediumImpact();
+                            TrackActionSheet.showForAlbum(
+                              context,
+                              album: alb,
+                              audioHandler: widget.audioHandler,
                             );
                           },
                           child: Container(
@@ -2029,7 +2578,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// Вкладка Артисты (В медиатеке / На сайте)
   Widget _buildArtistsView() {
-    final artists = _artistsScopeIndex == 0 ? _libraryArtists : _globalArtists;
+    final all = _artistsScopeIndex == 0 ? _libraryArtists : _globalArtists;
+    final artists = _filterArtists(all, _librarySearchQuery);
     return Column(
       children: [
         Padding(
@@ -2037,19 +2587,23 @@ class _HomeScreenState extends State<HomeScreen> {
           child: Row(
             children: [
               _buildCategoryChip(
-                label: 'В медиатеке (${_libraryArtists.length})',
+                label: _libraryArtistsTotal > _libraryArtists.length
+                    ? 'В медиатеке (${_libraryArtists.length}/$_libraryArtistsTotal)'
+                    : 'В медиатеке (${_libraryArtists.length})',
                 isSelected: _artistsScopeIndex == 0,
                 onSelected: () {
-                  setState(() => _artistsScopeIndex = 0);
+                  _setArtistsScope(0);
                   if (_libraryArtists.isEmpty) _loadArtists();
                 },
               ),
               const SizedBox(width: 8),
               _buildCategoryChip(
-                label: 'Все на сайте (${_globalArtists.length})',
+                label: _globalArtistsTotal > _globalArtists.length
+                    ? 'Все на сайте (${_globalArtists.length}/$_globalArtistsTotal)'
+                    : 'Все на сайте (${_globalArtists.length})',
                 isSelected: _artistsScopeIndex == 1,
                 onSelected: () {
-                  setState(() => _artistsScopeIndex = 1);
+                  _setArtistsScope(1);
                   if (_globalArtists.isEmpty) _loadArtists();
                 },
               ),
@@ -2058,7 +2612,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         Expanded(
           child: _isLoadingArtists && artists.isEmpty
-              ? const Center(child: CircularProgressIndicator(color: AppTheme.accent))
+              ? _buildArtistSkeletonList()
               : artists.isEmpty
                   ? Center(
                       child: Column(
@@ -2066,19 +2620,40 @@ class _HomeScreenState extends State<HomeScreen> {
                         children: [
                           const Icon(Icons.person_outline_rounded, size: 54, color: AppTheme.textMuted),
                           const SizedBox(height: 12),
-                          const Text('Артистов пока нет', style: TextStyle(color: AppTheme.textMuted)),
-                          const SizedBox(height: 12),
-                          FilledButton.tonal(
-                            onPressed: _loadArtists,
-                            child: const Text('Загрузить артистов'),
+                          Text(
+                            _librarySearchQuery.isEmpty
+                                ? 'Артистов пока нет'
+                                : 'Ничего не найдено по запросу «$_librarySearchQuery»',
+                            style: const TextStyle(color: AppTheme.textMuted),
                           ),
+                          if (_librarySearchQuery.isEmpty) ...[
+                            const SizedBox(height: 12),
+                            FilledButton.tonal(
+                              onPressed: _loadArtists,
+                              child: const Text('Загрузить артистов'),
+                            ),
+                          ],
                         ],
                       ),
                     )
                   : ListView.builder(
+                      key: const PageStorageKey<String>('home_artists_scroll'),
+                      controller: _artistsScrollController,
                       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                      itemCount: artists.length,
+                      itemCount: artists.length + (_isLoadingMoreArtists ? 1 : 0),
                       itemBuilder: (context, idx) {
+                        if (idx >= artists.length) {
+                          return const Center(
+                            child: Padding(
+                              padding: EdgeInsets.symmetric(vertical: 12),
+                              child: SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: CircularProgressIndicator(strokeWidth: 2.4, color: AppTheme.accent),
+                              ),
+                            ),
+                          );
+                        }
                         final art = artists[idx];
                         return Card(
                           margin: const EdgeInsets.symmetric(vertical: 4),
@@ -2131,6 +2706,14 @@ class _HomeScreenState extends State<HomeScreen> {
                                 ),
                               );
                             },
+                            onLongPress: () {
+                              HapticFeedback.mediumImpact();
+                              TrackActionSheet.showForArtist(
+                                context,
+                                artistName: art.name,
+                                audioHandler: widget.audioHandler,
+                              );
+                            },
                           ),
                         );
                       },
@@ -2140,25 +2723,155 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildLibraryTracksList(List<Track> list, String emptyText) {
+  /// Скелетон-заглушка сетки альбомов на время первой загрузки.
+  Widget _buildAlbumSkeletonGrid() {
+    return GridView.builder(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 2,
+        crossAxisSpacing: 12,
+        mainAxisSpacing: 12,
+        childAspectRatio: 0.78,
+      ),
+      itemCount: 6,
+      itemBuilder: (context, idx) {
+        return Container(
+          decoration: BoxDecoration(
+            color: AppTheme.bg2,
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Container(
+                  decoration: const BoxDecoration(
+                    color: AppTheme.bg3,
+                    borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(10.0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      height: 12,
+                      width: 110,
+                      decoration: BoxDecoration(
+                        color: AppTheme.bg3,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Container(
+                      height: 9,
+                      width: 70,
+                      decoration: BoxDecoration(
+                        color: AppTheme.bg3,
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  /// Скелетон-заглушка списка артистов на время первой загрузки.
+  ///
+  /// Раньше вместо него крутился одинокий спиннер — экран «прыгал»,
+  /// когда приходили данные. Скелетон держит ту же геометрию, что и
+  /// реальные карточки, поэтому переход получается бесшовным.
+  Widget _buildArtistSkeletonList() {
+    return ListView.builder(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      itemCount: 8,
+      itemBuilder: (context, idx) {
+        return Card(
+          margin: const EdgeInsets.symmetric(vertical: 4),
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+            leading: Container(
+              width: 48,
+              height: 48,
+              decoration: const BoxDecoration(color: AppTheme.bg3, shape: BoxShape.circle),
+            ),
+            title: Container(
+              height: 13,
+              width: 140,
+              decoration: BoxDecoration(
+                color: AppTheme.bg3,
+                borderRadius: BorderRadius.circular(6),
+              ),
+            ),
+            subtitle: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Container(
+                height: 10,
+                width: 90,
+                decoration: BoxDecoration(
+                  color: AppTheme.bg3,
+                  borderRadius: BorderRadius.circular(5),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// Список треков библиотеки/истории.
+  ///
+  /// [lazy] = true включает ленивую подгрузку: список получает свой
+  /// ScrollController и в конце показывает индикатор догрузки следующей
+  /// страницы (используется для «Все треки», где может быть 1000+ записей).
+  Widget _buildLibraryTracksList(
+    List<Track> list,
+    String emptyText, {
+    bool lazy = false,
+  }) {
     if (list.isEmpty) {
       return Center(child: Text(emptyText, style: const TextStyle(color: AppTheme.textMuted)));
     }
-    return ValueListenableBuilder<Track?>(
-      valueListenable: widget.audioHandler.currentTrackNotifier,
-      builder: (context, current, _) {
-        return ListView.builder(
-          itemExtent: 66.0,
-          itemCount: list.length,
-          itemBuilder: (context, i) {
-            final track = list[i];
-            return TrackTile(
-              track: track,
-              isPlaying: current?.id == track.id,
-              audioHandler: widget.audioHandler,
-              onTap: () => widget.audioHandler.playTrackList(list, i),
-            );
-          },
+    final bool isLoadingMore = lazy && _isLoadingMoreLibrary;
+    final bool hasMore = lazy && _hasMoreLibrary;
+    final int extra = (isLoadingMore || hasMore) ? 1 : 0;
+
+    return ListView.builder(
+      controller: lazy ? _libraryScrollController : null,
+      itemExtent: 66.0,
+      itemCount: list.length + extra,
+      itemBuilder: (context, i) {
+        if (i >= list.length) {
+          // Футер: индикатор догрузки следующей страницы.
+          return const Center(
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(strokeWidth: 2.4, color: AppTheme.accent),
+              ),
+            ),
+          );
+        }
+        final track = list[i];
+        return TrackPlayingBuilder(
+          currentTrack: widget.audioHandler.currentTrackNotifier,
+          trackId: track.id,
+          builder: (context, isPlaying) => TrackTile(
+            track: track,
+            isPlaying: isPlaying,
+            audioHandler: widget.audioHandler,
+            onTap: () => widget.audioHandler.playTrackList(list, i),
+          ),
         );
       },
     );
@@ -2227,6 +2940,19 @@ class _HomeScreenState extends State<HomeScreen> {
                         subtitle: Text('${pl.trackCount} треков', style: const TextStyle(color: AppTheme.textMuted, fontSize: 13)),
                         trailing: const Icon(Icons.play_circle_fill_rounded, color: AppTheme.accent, size: 36),
                         onTap: () => _openPlaylistTracks(pl),
+                        onLongPress: () {
+                          HapticFeedback.mediumImpact();
+                          TrackActionSheet.showForPlaylist(
+                            context,
+                            playlist: pl,
+                            audioHandler: widget.audioHandler,
+                            onPlaylistDeleted: () {
+                              setState(() {
+                                _playlists.removeWhere((p) => p.id == pl.id);
+                              });
+                            },
+                          );
+                        },
                       ),
                     );
                   },
@@ -2328,7 +3054,12 @@ class _HomeScreenState extends State<HomeScreen> {
                   children: [
                     const Text('Любимые треки', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.textPrimary)),
                     const SizedBox(height: 4),
-                    Text('${_likedTracks.length} треков в коллекции', style: const TextStyle(fontSize: 13, color: AppTheme.textSecondary)),
+                    Text(
+                      _likedTracksTotal > _likedTracks.length
+                          ? '${_likedTracks.length} из $_likedTracksTotal треков'
+                          : '${_likedTracks.length} треков в коллекции',
+                      style: const TextStyle(fontSize: 13, color: AppTheme.textSecondary),
+                    ),
                   ],
                 ),
               ),
@@ -2348,22 +3079,63 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
 
+        // Поиск по любимым (жалоба #2)
+        if (_likedTracks.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            child: _buildSectionSearchField(
+              controller: _favoritesSearchController,
+              hint: 'Поиск в любимых...',
+              onChanged: (val) => setState(() => _favoritesSearchQuery = val.trim()),
+            ),
+          ),
+
         Expanded(
           child: _likedTracks.isEmpty
               ? const Center(child: Text('Вы пока не добавили треки в любимые', style: TextStyle(color: AppTheme.textMuted)))
-              : ValueListenableBuilder<Track?>(
-                  valueListenable: widget.audioHandler.currentTrackNotifier,
-                  builder: (context, current, _) {
+              : Builder(
+                  builder: (context) {
+                    final visible = _filterList(_likedTracks, _favoritesSearchQuery);
+                    if (visible.isEmpty) {
+                      return Center(
+                        child: Text(
+                          'Ничего не найдено по запросу «$_favoritesSearchQuery»',
+                          style: const TextStyle(color: AppTheme.textMuted),
+                        ),
+                      );
+                    }
+                    // Догрузку показываем только когда фильтр пуст:
+                    // иначе «хвост» списка не соответствует запросу.
+                    final bool extra =
+                        _favoritesSearchQuery.isEmpty && (_isLoadingMoreLiked || _hasMoreLiked);
                     return ListView.builder(
+                      key: const PageStorageKey<String>('home_liked_scroll'),
+                      controller: _likedScrollController,
                       itemExtent: 66.0,
-                      itemCount: _likedTracks.length,
+                      itemCount: visible.length + (extra ? 1 : 0),
                       itemBuilder: (context, i) {
-                        final track = _likedTracks[i];
-                        return TrackTile(
-                          track: track,
-                          isPlaying: current?.id == track.id,
-                          audioHandler: widget.audioHandler,
-                          onTap: () => widget.audioHandler.playTrackList(_likedTracks, i),
+                        if (i >= visible.length) {
+                          return const Center(
+                            child: Padding(
+                              padding: EdgeInsets.symmetric(vertical: 12),
+                              child: SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: CircularProgressIndicator(strokeWidth: 2.4, color: AppTheme.accent),
+                              ),
+                            ),
+                          );
+                        }
+                        final track = visible[i];
+                        return TrackPlayingBuilder(
+                          currentTrack: widget.audioHandler.currentTrackNotifier,
+                          trackId: track.id,
+                          builder: (context, isPlaying) => TrackTile(
+                            track: track,
+                            isPlaying: isPlaying,
+                            audioHandler: widget.audioHandler,
+                            onTap: () => widget.audioHandler.playTrackList(visible, i),
+                          ),
                         );
                       },
                     );
@@ -2451,31 +3223,31 @@ class _HomeScreenState extends State<HomeScreen> {
                 _buildCategoryChip(
                   label: 'Лента (${_feedDrops.length})',
                   isSelected: _kentySubTab == 0,
-                  onSelected: () => setState(() => _kentySubTab = 0),
+                  onSelected: () => _setKentySubTab(0),
                 ),
                 const SizedBox(width: 8),
                 _buildCategoryChip(
                   label: 'Подписки (${_followingList.length})',
                   isSelected: _kentySubTab == 1,
-                  onSelected: () => setState(() => _kentySubTab = 1),
+                  onSelected: () => _setKentySubTab(1),
                 ),
                 const SizedBox(width: 8),
                 _buildCategoryChip(
                   label: 'Подписчики (${_followersList.length})',
                   isSelected: _kentySubTab == 2,
-                  onSelected: () => setState(() => _kentySubTab = 2),
+                  onSelected: () => _setKentySubTab(2),
                 ),
                 const SizedBox(width: 8),
                 _buildCategoryChip(
                   label: 'Поиск кентов',
                   isSelected: _kentySubTab == 3,
-                  onSelected: () => setState(() => _kentySubTab = 3),
+                  onSelected: () => _setKentySubTab(3),
                 ),
                 const SizedBox(width: 8),
                 _buildCategoryChip(
                   label: 'TG-Каналы',
                   isSelected: _kentySubTab == 4,
-                  onSelected: () => setState(() => _kentySubTab = 4),
+                  onSelected: () => _setKentySubTab(4),
                 ),
               ],
             ),
@@ -2602,14 +3374,18 @@ class _HomeScreenState extends State<HomeScreen> {
 
               // Список треков дропа
               ...drop.tracks.map((track) {
-                return ValueListenableBuilder<Track?>(
-                  valueListenable: widget.audioHandler.currentTrackNotifier,
-                  builder: (context, current, _) {
+                return TrackPlayingBuilder(
+                  currentTrack: widget.audioHandler.currentTrackNotifier,
+                  trackId: track.id,
+                  builder: (context, isPlaying) {
                     return TrackTile(
                       track: track,
-                      isPlaying: current?.id == track.id,
+                      isPlaying: isPlaying,
                       audioHandler: widget.audioHandler,
-                      onTap: () => widget.audioHandler.playTrackList(drop.tracks, drop.tracks.indexOf(track)),
+                      onTap: () => widget.audioHandler.playTrackList(
+                        drop.tracks,
+                        drop.tracks.indexWhere((t) => t.id == track.id),
+                      ),
                     );
                   },
                 );
@@ -2669,10 +3445,20 @@ class _HomeScreenState extends State<HomeScreen> {
                 TextButton(
                   style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                   onPressed: () async {
-                    await _apiService.unfollowUser(u.id);
-                    setState(() {
-                      _followingList.removeAt(idx);
-                    });
+                    // D7: удаляем из списка только при подтверждённом успехе.
+                    try {
+                      final ok = await _apiService.unfollowUser(u.id);
+                      if (!mounted) return;
+                      if (!ok) {
+                        _showActionError('Сервер не подтвердил отписку');
+                        return;
+                      }
+                      setState(() {
+                        _followingList.removeWhere((f) => f.id == u.id);
+                      });
+                    } catch (e) {
+                      _showActionError(e);
+                    }
                   },
                   child: const Text('Отписаться', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
                 ),
@@ -2740,12 +3526,16 @@ class _HomeScreenState extends State<HomeScreen> {
                       padding: const EdgeInsets.symmetric(horizontal: 10),
                     ),
                     onPressed: () async {
-                      final ok = await _apiService.followUser(u.id);
-                      if (ok) {
-                        setState(() {
-                          u.isFollowing = true;
-                          _followingList.add(u);
-                        });
+                      try {
+                        final ok = await _apiService.followUser(u.id);
+                        if (ok && mounted) {
+                          setState(() {
+                            u.isFollowing = true;
+                            _followingList.add(u);
+                          });
+                        }
+                      } catch (e) {
+                        _showActionError(e);
                       }
                     },
                     child: const Text('В ответ', style: TextStyle(fontSize: 11)),
@@ -2874,18 +3664,34 @@ class _HomeScreenState extends State<HomeScreen> {
                                   padding: const EdgeInsets.symmetric(horizontal: 12),
                                 ),
                                 onPressed: () async {
-                                  if (isFollowing) {
-                                    await _apiService.unfollowUser(u.id);
-                                    setState(() {
-                                      _followingList.removeWhere((f) => f.id == u.id);
-                                      u.isFollowing = false;
-                                    });
-                                  } else {
-                                    await _apiService.followUser(u.id);
-                                    setState(() {
-                                      u.isFollowing = true;
-                                      _followingList.add(u);
-                                    });
+                                  // D7: состояние меняем только при подтверждённом
+                                  // успехе, иначе UI расходится с сервером.
+                                  try {
+                                    if (isFollowing) {
+                                      final ok = await _apiService.unfollowUser(u.id);
+                                      if (!mounted) return;
+                                      if (!ok) {
+                                        _showActionError('Сервер не подтвердил отписку');
+                                        return;
+                                      }
+                                      setState(() {
+                                        _followingList.removeWhere((f) => f.id == u.id);
+                                        u.isFollowing = false;
+                                      });
+                                    } else {
+                                      final ok = await _apiService.followUser(u.id);
+                                      if (!mounted) return;
+                                      if (!ok) {
+                                        _showActionError('Сервер не подтвердил подписку');
+                                        return;
+                                      }
+                                      setState(() {
+                                        u.isFollowing = true;
+                                        _followingList.add(u);
+                                      });
+                                    }
+                                  } catch (e) {
+                                    _showActionError(e);
                                   }
                                 },
                                 child: Text(isFollowing ? 'Подписан' : 'Подписаться', style: const TextStyle(fontSize: 12)),

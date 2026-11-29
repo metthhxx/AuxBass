@@ -4,10 +4,12 @@ import '../models/album.dart';
 import '../models/playlist.dart';
 import '../models/social_user.dart';
 import '../models/track.dart';
+import '../services/api_exception.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
 import '../theme/app_theme.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/track_playing_builder.dart';
 import '../widgets/track_tile.dart';
 import 'album_detail_screen.dart';
 import 'playlist_detail_screen.dart';
@@ -38,6 +40,11 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
   bool _isFollowLoading = false;
   int _activeTab = 0; // 0: Треки, 1: Плейлисты, 2: Альбомы
 
+  /// D8: какие секции не загрузились. Раньше частичный сбой молча
+  /// превращал вкладку в пустой список — пользователь думал, что там
+  /// действительно ничего нет. Теперь показываем баннер с повтором.
+  final Set<String> _failedSections = <String>{};
+
   @override
   void initState() {
     super.initState();
@@ -46,49 +53,79 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
   }
 
   Future<void> _loadAllUserData() async {
-    setState(() => _isLoading = true);
-    try {
-      final userFuture = _apiService.getUserProfile(widget.userId);
-      final tracksFuture = _apiService.getUserLibrary(widget.userId);
-      final playlistsFuture = _apiService.getUserPlaylists(widget.userId);
-      final albumsFuture = _apiService.getUserAlbums(widget.userId);
+    setState(() {
+      _isLoading = true;
+      _failedSections.clear();
+    });
 
-      final results = await Future.wait([
-        userFuture.catchError((_) => widget.initialUser ?? SocialUser(id: widget.userId)),
-        tracksFuture.catchError((_) => <Track>[]),
-        playlistsFuture.catchError((_) => <Playlist>[]),
-        albumsFuture.catchError((_) => <Album>[]),
-      ]);
+    // D8: каждый запрос обрабатываем отдельно, чтобы понять, что именно
+    // упало, и не терять уже полученные данные из-за одного сбоя.
+    final user = await _apiService
+        .getUserProfile(widget.userId)
+        .then<SocialUser?>((u) => u)
+        .catchError((_) {
+      _failedSections.add('профиль');
+      return null;
+    });
+    final tracks = await _apiService
+        .getUserLibrary(widget.userId)
+        .then<List<Track>?>((t) => t)
+        .catchError((_) {
+      _failedSections.add('треки');
+      return null;
+    });
+    final playlists = await _apiService
+        .getUserPlaylists(widget.userId)
+        .then<List<Playlist>?>((p) => p)
+        .catchError((_) {
+      _failedSections.add('плейлисты');
+      return null;
+    });
+    final albums = await _apiService
+        .getUserAlbums(widget.userId)
+        .then<List<Album>?>((a) => a)
+        .catchError((_) {
+      _failedSections.add('альбомы');
+      return null;
+    });
 
-      if (mounted) {
-        setState(() {
-          _user = results[0] as SocialUser;
-          _tracks = results[1] as List<Track>;
-          _playlists = results[2] as List<Playlist>;
-          _albums = results[3] as List<Album>;
-          _isLoading = false;
-        });
-      }
-    } catch (_) {
-      if (mounted) setState(() => _isLoading = false);
-    }
+    if (!mounted) return;
+    setState(() {
+      _user = user ?? widget.initialUser ?? SocialUser(id: widget.userId);
+      if (tracks != null) _tracks = tracks;
+      if (playlists != null) _playlists = playlists;
+      if (albums != null) _albums = albums;
+      _isLoading = false;
+    });
   }
 
   Future<void> _toggleFollow() async {
     if (_user == null || _isFollowLoading) return;
     setState(() => _isFollowLoading = true);
     final currentlyFollowing = _user!.isFollowing;
-    final success = currentlyFollowing
-        ? await _apiService.unfollowUser(_user!.id)
-        : await _apiService.followUser(_user!.id);
+    try {
+      final success = currentlyFollowing
+          ? await _apiService.unfollowUser(_user!.id)
+          : await _apiService.followUser(_user!.id);
 
-    if (mounted) {
-      setState(() {
-        _isFollowLoading = false;
-        if (success) {
-          _user!.isFollowing = !currentlyFollowing;
-        }
-      });
+      if (mounted) {
+        setState(() {
+          _isFollowLoading = false;
+          if (success) {
+            _user!.isFollowing = !currentlyFollowing;
+          }
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isFollowLoading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(apiErrorMessage(e)),
+          backgroundColor: Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
     }
   }
 
@@ -310,14 +347,51 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
           ),
         ),
 
+        // D8: баннер о частичном сбое загрузки с кнопкой повтора.
+        if (_failedSections.isNotEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: AppTheme.bg2,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.orangeAccent.withAlpha(90)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.cloud_off_rounded, size: 18, color: Colors.orangeAccent),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Не удалось загрузить: ${_failedSections.join(', ')}',
+                        style: const TextStyle(fontSize: 12.5, color: AppTheme.textSecondary),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: _loadAllUserData,
+                      child: const Text('Повторить'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+
         // Содержимое активного таба
         if (_activeTab == 0) ...[
           if (_tracks.isEmpty)
-            const SliverToBoxAdapter(
+            SliverToBoxAdapter(
               child: Padding(
-                padding: EdgeInsets.all(40.0),
+                padding: const EdgeInsets.all(40.0),
                 child: Center(
-                  child: Text('У пользователя пока нет треков', style: TextStyle(color: AppTheme.textMuted)),
+                  child: Text(
+                    _failedSections.contains('треки')
+                        ? 'Не удалось загрузить треки'
+                        : 'У пользователя пока нет треков',
+                    style: const TextStyle(color: AppTheme.textMuted),
+                  ),
                 ),
               ),
             )
@@ -328,10 +402,10 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
                 delegate: SliverChildBuilderDelegate(
                   (context, index) {
                     final track = _tracks[index];
-                    return ValueListenableBuilder<Track?>(
-                      valueListenable: widget.audioHandler.currentTrackNotifier,
-                      builder: (context, currentTrack, _) {
-                        final isPlaying = currentTrack?.id == track.id;
+                    return TrackPlayingBuilder(
+                      currentTrack: widget.audioHandler.currentTrackNotifier,
+                      trackId: track.id,
+                      builder: (context, isPlaying) {
                         return TrackTile(
                           track: track,
                           isPlaying: isPlaying,
@@ -349,11 +423,16 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
             ),
         ] else if (_activeTab == 1) ...[
           if (_playlists.isEmpty)
-            const SliverToBoxAdapter(
+            SliverToBoxAdapter(
               child: Padding(
-                padding: EdgeInsets.all(40.0),
+                padding: const EdgeInsets.all(40.0),
                 child: Center(
-                  child: Text('У пользователя нет публичных плейлистов', style: TextStyle(color: AppTheme.textMuted)),
+                  child: Text(
+                    _failedSections.contains('плейлисты')
+                        ? 'Не удалось загрузить плейлисты'
+                        : 'У пользователя нет публичных плейлистов',
+                    style: const TextStyle(color: AppTheme.textMuted),
+                  ),
                 ),
               ),
             )
@@ -402,11 +481,16 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
             ),
         ] else if (_activeTab == 2) ...[
           if (_albums.isEmpty)
-            const SliverToBoxAdapter(
+            SliverToBoxAdapter(
               child: Padding(
-                padding: EdgeInsets.all(40.0),
+                padding: const EdgeInsets.all(40.0),
                 child: Center(
-                  child: Text('У пользователя нет добавленных альбомов', style: TextStyle(color: AppTheme.textMuted)),
+                  child: Text(
+                    _failedSections.contains('альбомы')
+                        ? 'Не удалось загрузить альбомы'
+                        : 'У пользователя нет добавленных альбомов',
+                    style: const TextStyle(color: AppTheme.textMuted),
+                  ),
                 ),
               ),
             )

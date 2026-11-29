@@ -3,11 +3,11 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
-import 'package:palette_generator/palette_generator.dart';
 import '../models/track.dart';
 import '../screens/artist_detail_screen.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
+import '../services/cover_palette_service.dart';
 import '../services/player_settings_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/track_action_sheet.dart';
@@ -31,6 +31,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   // Динамическая палитра обложки
   Color? _dominantColor;
   String? _lastCoverUrl;
+  int _paletteRequestId = 0;
 
   // Интерактивный скретч винила
   bool _isScratching = false;
@@ -58,6 +59,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     }
 
     PlayerSettingsService.dynamicThemeNotifier.addListener(_onDynamicThemeChanged);
+    // E4: палитра обновляется из слушателя, а не из build().
+    widget.audioHandler.currentTrackNotifier.addListener(_onCurrentTrackChanged);
     final initialTrack = widget.audioHandler.currentTrack;
     if (initialTrack != null) {
       _updateCoverPalette(initialTrack);
@@ -67,8 +70,14 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   @override
   void dispose() {
     PlayerSettingsService.dynamicThemeNotifier.removeListener(_onDynamicThemeChanged);
+    widget.audioHandler.currentTrackNotifier.removeListener(_onCurrentTrackChanged);
     _spinController.dispose();
     super.dispose();
+  }
+
+  void _onCurrentTrackChanged() {
+    final track = widget.audioHandler.currentTrackNotifier.value;
+    if (track != null) _updateCoverPalette(track);
   }
 
   void _onDynamicThemeChanged() {
@@ -81,6 +90,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
   Future<void> _updateCoverPalette(Track track) async {
     if (!PlayerSettingsService.dynamicThemeNotifier.value) {
+      _lastCoverUrl = null;
       if (_dominantColor != null) {
         setState(() => _dominantColor = null);
       }
@@ -88,6 +98,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     }
     final url = track.fullCoverUrl;
     if (url == null) {
+      _lastCoverUrl = null;
       if (_dominantColor != null) {
         setState(() => _dominantColor = null);
       }
@@ -96,20 +107,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     if (url == _lastCoverUrl) return;
     _lastCoverUrl = url;
 
-    try {
-      final palette = await PaletteGenerator.fromImageProvider(
-        CachedNetworkImageProvider(url),
-        maximumColorCount: 16,
-      );
-      final color = palette.vibrantColor?.color ??
-          palette.dominantColor?.color ??
-          palette.lightVibrantColor?.color;
-      if (mounted && color != null) {
-        setState(() {
-          _dominantColor = color;
-        });
-      }
-    } catch (_) {}
+    // E3: палитра считается один раз на обложку и кешируется в памяти
+    // процесса (CoverPaletteService), поэтому повторное открытие плеера
+    // и возврат к уже игравшему треку не декодируют картинку заново.
+    final requestId = ++_paletteRequestId;
+    final color = await CoverPaletteService.get(url);
+    if (!mounted || requestId != _paletteRequestId) return;
+    setState(() => _dominantColor = color);
   }
 
   Future<void> _toggleLike(Track currentTrack) async {
@@ -120,6 +124,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         setState(() {
           currentTrack.isLiked = newStatus;
         });
+        // F5: тактильный отклик на успешный лайк.
+        HapticFeedback.lightImpact();
       }
     } catch (_) {
     } finally {
@@ -260,8 +266,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 ),
               );
             }
-
-            _updateCoverPalette(currentTrack);
 
             if (style == PlayerStyle.djx) {
               return _buildDjxTurntablePlayer(currentTrack);
@@ -768,7 +772,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                         ),
                                         child: Slider(
                                           value: volume,
-                                          onChanged: (val) => widget.audioHandler.player.setVolume(val),
+                                          onChanged: (val) {
+                                            widget.audioHandler.player.setVolume(val);
+                                            PlayerSettingsService.setVolume(val);
+                                          },
                                         ),
                                       ),
                                     ],
@@ -798,49 +805,72 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                               },
                             ),
 
-                            // Like button
-                            GestureDetector(
-                              onTap: _isLikeLoading ? null : () => _toggleLike(currentTrack),
-                              child: Container(
-                                width: 38,
-                                height: 38,
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFF12141A),
-                                  borderRadius: BorderRadius.circular(6),
-                                  border: Border.all(
-                                    color: currentTrack.isLiked ? const Color(0xFFFF4B7B) : const Color(0xFF20242E),
-                                  ),
-                                  boxShadow: [
-                                    if (currentTrack.isLiked)
-                                      const BoxShadow(color: Color(0x66FF4B7B), blurRadius: 10),
-                                  ],
-                                ),
-                                child: Center(
-                                  child: _isLikeLoading
-                                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFFFF4B7B)))
-                                      : Icon(
-                                          currentTrack.isLiked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-                                          size: 18,
-                                          color: currentTrack.isLiked ? const Color(0xFFFF4B7B) : const Color(0xFF888E99),
+                            // Like button (тап-таргет 48 dp, визуал 38 dp)
+                            // F3: подпись для TalkBack (иконочная кнопка без текста).
+                            Semantics(
+                              button: true,
+                              label: currentTrack.isLiked ? 'Убрать из избранного' : 'Добавить в избранное',
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: _isLikeLoading ? null : () => _toggleLike(currentTrack),
+                                child: SizedBox(
+                                  width: 48,
+                                  height: 48,
+                                  child: Center(
+                                    child: Container(
+                                      width: 38,
+                                      height: 38,
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF12141A),
+                                        borderRadius: BorderRadius.circular(6),
+                                        border: Border.all(
+                                          color: currentTrack.isLiked ? const Color(0xFFFF4B7B) : const Color(0xFF20242E),
                                         ),
+                                        boxShadow: [
+                                          if (currentTrack.isLiked)
+                                            const BoxShadow(color: Color(0x66FF4B7B), blurRadius: 10),
+                                        ],
+                                      ),
+                                      child: Center(
+                                        child: _isLikeLoading
+                                            ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFFFF4B7B)))
+                                            : Icon(
+                                                currentTrack.isLiked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                                                size: 18,
+                                                color: currentTrack.isLiked ? const Color(0xFFFF4B7B) : const Color(0xFF888E99),
+                                              ),
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 6),
 
-                            // Queue button
-                            GestureDetector(
-                              onTap: () => _showQueueSheet(context),
-                              child: Container(
-                                width: 38,
-                                height: 38,
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFF12141A),
-                                  borderRadius: BorderRadius.circular(6),
-                                  border: Border.all(color: const Color(0xFF20242E)),
-                                ),
-                                child: const Center(
-                                  child: Icon(Icons.menu_rounded, size: 18, color: Color(0xFF888E99)),
+                            // Queue button (тап-таргет 48 dp, визуал 38 dp)
+                            // F3: подпись для TalkBack.
+                            Semantics(
+                              button: true,
+                              label: 'Очередь воспроизведения',
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () => _showQueueSheet(context),
+                                child: SizedBox(
+                                  width: 48,
+                                  height: 48,
+                                  child: Center(
+                                    child: Container(
+                                      width: 38,
+                                      height: 38,
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF12141A),
+                                        borderRadius: BorderRadius.circular(6),
+                                        border: Border.all(color: const Color(0xFF20242E)),
+                                      ),
+                                      child: const Center(
+                                        child: Icon(Icons.menu_rounded, size: 18, color: Color(0xFF888E99)),
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -1434,6 +1464,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                               color: currentTrack.isLiked ? AppTheme.accent : AppTheme.textSecondary,
                               size: 28,
                             ),
+                      // F3: tooltip даёт TalkBack осмысленную подпись.
+                      tooltip: currentTrack.isLiked ? 'Убрать из избранного' : 'Добавить в избранное',
                       onPressed: _isLikeLoading ? null : () => _toggleLike(currentTrack),
                     ),
                   ],
@@ -1464,6 +1496,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                           child: Slider(
                             value: currentVal > maxVal ? maxVal : currentVal,
                             max: maxVal > 0 ? maxVal : 1.0,
+                            // F3: TalkBack читает позицию как время, а не как число мс.
+                            semanticFormatterCallback: (val) =>
+                                _formatTime(Duration(milliseconds: val.toInt())),
                             onChanged: (val) => setState(() => _dragPosition = val),
                             onChangeEnd: (val) {
                               widget.audioHandler.seek(Duration(milliseconds: val.toInt()));
@@ -1495,14 +1530,20 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                         color: widget.audioHandler.isShuffle ? (_dominantColor ?? AppTheme.accent) : AppTheme.textMuted,
                         size: 26,
                       ),
+                      tooltip: widget.audioHandler.isShuffle ? 'Выключить перемешивание' : 'Перемешать',
                       onPressed: () {
+                        HapticFeedback.selectionClick();
                         widget.audioHandler.toggleShuffle();
                         setState(() {});
                       },
                     ),
                     IconButton(
                       icon: const Icon(Icons.skip_previous_rounded, color: AppTheme.textPrimary, size: 38),
-                      onPressed: () => widget.audioHandler.skipToPrevious(),
+                      tooltip: 'Предыдущий трек',
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        widget.audioHandler.skipToPrevious();
+                      },
                     ),
                     StreamBuilder<PlayerState>(
                       stream: widget.audioHandler.player.playerStateStream,
@@ -1516,51 +1557,62 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                             ? (_dominantColor!.computeLuminance() > 0.5 ? Colors.black : Colors.white)
                             : AppTheme.accentText;
 
-                        return GestureDetector(
-                          onTap: () {
-                            if (isPlaying) {
-                              widget.audioHandler.pause();
-                            } else {
-                              widget.audioHandler.play();
-                            }
-                          },
-                          child: Container(
-                            width: 68,
-                            height: 68,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: btnColor,
-                              boxShadow: [
-                                BoxShadow(
-                                  color: btnColor.withAlpha(120),
-                                  blurRadius: 16,
-                                  offset: const Offset(0, 6),
-                                ),
-                              ],
-                            ),
-                            child: isBuffering
-                                ? Center(
-                                    child: SizedBox(
-                                      width: 28,
-                                      height: 28,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 3,
-                                        valueColor: AlwaysStoppedAnimation(btnTextColor),
-                                      ),
-                                    ),
-                                  )
-                                : Icon(
-                                    isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                                    size: 40,
-                                    color: btnTextColor,
+                        // F3: кастомная круглая кнопка — без Semantics TalkBack
+                        // видит просто «контейнер» без роли и подписи.
+                        return Semantics(
+                          button: true,
+                          label: isPlaying ? 'Пауза' : 'Воспроизвести',
+                          child: GestureDetector(
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              if (isPlaying) {
+                                widget.audioHandler.pause();
+                              } else {
+                                widget.audioHandler.play();
+                              }
+                            },
+                            child: Container(
+                              width: 68,
+                              height: 68,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: btnColor,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: btnColor.withAlpha(120),
+                                    blurRadius: 16,
+                                    offset: const Offset(0, 6),
                                   ),
+                                ],
+                              ),
+                              child: isBuffering
+                                  ? Center(
+                                      child: SizedBox(
+                                        width: 28,
+                                        height: 28,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 3,
+                                          valueColor: AlwaysStoppedAnimation(btnTextColor),
+                                        ),
+                                      ),
+                                    )
+                                  : Icon(
+                                      isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                                      size: 40,
+                                      color: btnTextColor,
+                                    ),
+                            ),
                           ),
                         );
                       },
                     ),
                     IconButton(
                       icon: const Icon(Icons.skip_next_rounded, color: AppTheme.textPrimary, size: 38),
-                      onPressed: () => widget.audioHandler.skipToNext(),
+                      tooltip: 'Следующий трек',
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        widget.audioHandler.skipToNext();
+                      },
                     ),
                     IconButton(
                       icon: Icon(
@@ -1570,7 +1622,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                         color: widget.audioHandler.loopMode != LoopMode.off ? (_dominantColor ?? AppTheme.accent) : AppTheme.textMuted,
                         size: 26,
                       ),
+                      tooltip: switch (widget.audioHandler.loopMode) {
+                        LoopMode.off => 'Повтор выключен',
+                        LoopMode.all => 'Повтор всех',
+                        LoopMode.one => 'Повтор одного трека',
+                      },
                       onPressed: () {
+                        HapticFeedback.selectionClick();
                         widget.audioHandler.toggleLoopMode();
                         setState(() {});
                       },

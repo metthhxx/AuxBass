@@ -1,3 +1,4 @@
+import 'json_utils.dart';
 import 'user.dart';
 
 class AuthResponse {
@@ -10,11 +11,11 @@ class AuthResponse {
   });
 
   factory AuthResponse.fromJson(Map<String, dynamic> json) {
+    // D6: толерантный разбор.
+    final rawUser = json['user'];
     return AuthResponse(
-      token: json['token'] as String,
-      user: json['user'] != null
-          ? User.fromJson(json['user'] as Map<String, dynamic>)
-          : null,
+      token: asString(json['token']),
+      user: rawUser is Map ? User.fromJson(Map<String, dynamic>.from(rawUser)) : null,
     );
   }
 }

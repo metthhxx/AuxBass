@@ -6,7 +6,11 @@ import 'screens/home_screen.dart';
 import 'screens/login_screen.dart';
 import 'services/audio_player_handler.dart';
 import 'services/auth_service.dart';
+import 'services/connectivity_service.dart';
+import 'services/deep_link_service.dart';
+import 'services/image_cache_manager.dart';
 import 'services/player_settings_service.dart';
+import 'services/update_service.dart';
 import 'theme/app_theme.dart';
 
 late final AudioPlayerHandler audioHandler;
@@ -16,6 +20,18 @@ void main() async {
 
   // Инициализация настроек плеера (стиль отображения)
   await PlayerSettingsService.init();
+
+  // Лимитированный дисковый кеш обложек (300 файлов / 7 дней)
+  initImageCache();
+
+  // Реальная версия приложения из манифеста (для проверки обновлений)
+  await UpdateService.init();
+
+  // Приём внешних ссылок (auxbass://... и https://aux.ganj4craft.ru/...)
+  await DeepLinkService.init();
+
+  // G8: отслеживание состояния сети для офлайн-баннера.
+  await ConnectivityService.instance.init();
 
   // Принудительная блокировка портретной ориентации (без автоповорота)
   await SystemChrome.setPreferredOrientations([
@@ -80,24 +96,24 @@ class _AuthGateState extends State<AuthGate> {
 
   Future<void> _checkInitialAuth() async {
     final cachedUser = await _authService.getSavedUser();
-    if (cachedUser != null) {
-      if (mounted) {
-        setState(() {
-          _currentUser = cachedUser;
-          _isChecking = false;
-        });
-      }
-      _authService.validateSession();
-      return;
-    }
 
-    final user = await _authService.validateSession();
-    if (mounted) {
+    // Показываем интерфейс сразу по кэшу, чтобы не держать пользователя
+    // на сплэше, но результат проверки сессии обязательно дожидаемся:
+    // если сервер ответил 401/403 — уводим на экран логина.
+    if (cachedUser != null && mounted) {
       setState(() {
-        _currentUser = user;
+        _currentUser = cachedUser;
         _isChecking = false;
       });
     }
+
+    final user = await _authService.validateSession();
+
+    if (!mounted) return;
+    setState(() {
+      _currentUser = user;
+      _isChecking = false;
+    });
   }
 
   @override

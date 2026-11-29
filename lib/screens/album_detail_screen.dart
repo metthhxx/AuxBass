@@ -1,12 +1,15 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../models/album.dart';
 import '../models/track.dart';
+import '../services/api_exception.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
 import '../theme/app_theme.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/track_action_sheet.dart';
+import '../widgets/track_playing_builder.dart';
 import 'artist_detail_screen.dart';
 
 class AlbumDetailScreen extends StatefulWidget {
@@ -31,6 +34,10 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
   bool _isLoading = true;
   String? _error;
   bool _isAddingAll = false;
+
+  /// D12: прогресс пакетного добавления в медиатеку.
+  int _addAllDone = 0;
+  int _addAllTotal = 0;
 
   @override
   void initState() {
@@ -76,24 +83,78 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
     widget.audioHandler.playTrackList(list, 0);
   }
 
-  Future<void> _addAllToLibrary() async {
-    if (_album == null || _album!.tracks.isEmpty) return;
-    setState(() => _isAddingAll = true);
-    int added = 0;
-    for (final t in _album!.tracks) {
-      final success = await _apiService.addTrackToLibrary(t.id);
-      if (success) added++;
+  /// D12: пакетное добавление альбома в медиатеку.
+  ///
+  /// Раньше треки добавлялись строго по одному в последовательном цикле:
+  /// на альбоме из 20 треков это 20 round-trip'ов подряд без какой-либо
+  /// обратной связи, а частичный сбой оставлял половину добавленной без
+  /// возможности повторить только неудачные. Теперь работаем ограниченным
+  /// пулом (3 параллельно), показываем прогресс и предлагаем повторить
+  /// именно те треки, которые не прошли.
+  Future<void> _addAllToLibrary({List<Track>? only}) async {
+    final source = only ?? _album?.tracks ?? const <Track>[];
+    if (source.isEmpty) return;
+
+    setState(() {
+      _isAddingAll = true;
+      _addAllTotal = source.length;
+      _addAllDone = 0;
+    });
+
+    final queue = List<Track>.from(source);
+    final failedTracks = <Track>[];
+    String? lastError;
+
+    Future<void> worker() async {
+      while (queue.isNotEmpty) {
+        final track = queue.removeAt(0);
+        try {
+          final success = await _apiService.addTrackToLibrary(track.id);
+          if (!success) failedTracks.add(track);
+        } catch (e) {
+          // Один сбойный трек не должен обрывать добавление всего альбома.
+          failedTracks.add(track);
+          lastError = apiErrorMessage(e);
+        }
+        if (!mounted) return;
+        setState(() => _addAllDone++);
+      }
     }
-    if (mounted) {
-      setState(() => _isAddingAll = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Добавлено треков в библиотеку: $added'),
-          backgroundColor: AppTheme.bg3,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
+
+    final workers = <Future<void>>[];
+    for (var i = 0; i < 3 && i < source.length; i++) {
+      workers.add(worker());
     }
+    await Future.wait(workers);
+
+    if (!mounted) return;
+    HapticFeedback.mediumImpact();
+    setState(() => _isAddingAll = false);
+
+    final added = source.length - failedTracks.length;
+    final String message;
+    if (failedTracks.isEmpty) {
+      message = 'Добавлено треков в библиотеку: $added';
+    } else if (added == 0) {
+      message = 'Не удалось добавить треки: ${lastError ?? 'неизвестная ошибка'}';
+    } else {
+      message = 'Добавлено: $added, не удалось: ${failedTracks.length}';
+    }
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: failedTracks.isEmpty ? AppTheme.bg3 : Colors.redAccent,
+        behavior: SnackBarBehavior.floating,
+        action: failedTracks.isEmpty
+            ? null
+            : SnackBarAction(
+                label: 'Повторить',
+                textColor: Colors.white,
+                onPressed: () => _addAllToLibrary(only: failedTracks),
+              ),
+      ),
+    );
   }
 
   @override
@@ -287,6 +348,25 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                     ),
                   ],
                 ),
+
+                // D12: живой прогресс пакетного добавления.
+                if (_isAddingAll && _addAllTotal > 0) ...[
+                  const SizedBox(height: 14),
+                  Text(
+                    'Добавлено $_addAllDone из $_addAllTotal',
+                    style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: _addAllDone / _addAllTotal,
+                      minHeight: 4,
+                      backgroundColor: AppTheme.bg2,
+                      color: AppTheme.accent,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -299,10 +379,10 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
             delegate: SliverChildBuilderDelegate(
               (context, index) {
                 final track = album.tracks[index];
-                return ValueListenableBuilder<Track?>(
-                  valueListenable: widget.audioHandler.currentTrackNotifier,
-                  builder: (context, currentTrack, _) {
-                    final isPlaying = currentTrack?.id == track.id;
+                return TrackPlayingBuilder(
+                  currentTrack: widget.audioHandler.currentTrackNotifier,
+                  trackId: track.id,
+                  builder: (context, isPlaying) {
                     return InkWell(
                       onTap: () {
                         widget.audioHandler.playTrackList(album.tracks, index);

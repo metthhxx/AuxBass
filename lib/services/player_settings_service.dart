@@ -10,6 +10,7 @@ class PlayerSettingsService {
   static const String _key = 'auxbass_player_style';
   static const String _keyScratch = 'auxbass_scratch_enabled';
   static const String _keyDynamicTheme = 'auxbass_dynamic_theme_enabled';
+  static const String _keyVolume = 'auxbass_player_volume';
 
   static final ValueNotifier<PlayerStyle> playerStyleNotifier =
       ValueNotifier<PlayerStyle>(PlayerStyle.djx);
@@ -19,6 +20,9 @@ class PlayerSettingsService {
 
   static final ValueNotifier<bool> dynamicThemeNotifier =
       ValueNotifier<bool>(true);
+
+  /// Сохранённая громкость плеера (0.0–1.0). Применяется при старте.
+  static final ValueNotifier<double> volumeNotifier = ValueNotifier<double>(1.0);
 
   static Future<void> init() async {
     try {
@@ -33,6 +37,17 @@ class PlayerSettingsService {
 
       scratchEnabledNotifier.value = prefs.getBool(_keyScratch) ?? true;
       dynamicThemeNotifier.value = prefs.getBool(_keyDynamicTheme) ?? true;
+      volumeNotifier.value = (prefs.getDouble(_keyVolume) ?? 1.0).clamp(0.0, 1.0);
+    } catch (_) {}
+  }
+
+  /// Сохранить громкость (вызывается при изменении слайдера).
+  static Future<void> setVolume(double volume) async {
+    final clamped = volume.clamp(0.0, 1.0);
+    volumeNotifier.value = clamped;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setDouble(_keyVolume, clamped);
     } catch (_) {}
   }
 

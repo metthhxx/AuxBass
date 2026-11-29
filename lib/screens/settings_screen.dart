@@ -166,7 +166,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _showUpdateDialog(update);
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('У вас установлена актуальная версия (v${UpdateService.currentVersion})')),
+          SnackBar(content: Text('У вас установлена актуальная версия (v${UpdateService.currentVersion})')),
         );
       }
     } finally {
@@ -550,7 +550,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ListTile(
                   leading: const Icon(Icons.system_update_rounded, color: AppTheme.accentLight),
                   title: const Text('Обновление приложения', style: TextStyle(fontWeight: FontWeight.w600, color: AppTheme.textPrimary)),
-                  subtitle: const Text('Версия ${UpdateService.currentVersion} • Проверить обновления', style: TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
+                  subtitle: Text('Версия ${UpdateService.currentVersion} • Проверить обновления', style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
                   trailing: _isCheckingUpdate
                       ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: AppTheme.accent))
                       : const Icon(Icons.chevron_right_rounded, color: AppTheme.textMuted),

@@ -1,3 +1,5 @@
+import 'json_utils.dart';
+
 class SocialUser {
   final int id;
   final String? username;
@@ -127,11 +129,12 @@ class SocialUser {
         rawJson['avatar_url'] ??
         rawJson['avatar']) as String?;
 
+    // D6: толерантный разбор — id и счётчики могут прийти строкой.
     return SocialUser(
-      id: (json['id'] as num?)?.toInt() ??
-          (json['user_id'] as num?)?.toInt() ??
-          (rawJson['id'] as num?)?.toInt() ??
-          (rawJson['user_id'] as num?)?.toInt() ??
+      id: asIntOrNull(json['id']) ??
+          asIntOrNull(json['user_id']) ??
+          asIntOrNull(rawJson['id']) ??
+          asIntOrNull(rawJson['user_id']) ??
           0,
       username: uName,
       firstName: fName,
@@ -139,38 +142,38 @@ class SocialUser {
       customNickname: cNick,
       rawDisplayName: rawName,
       photoUrl: pUrl,
-      bio: (json['bio'] ?? rawJson['bio']) as String?,
-      followersCount: (json['followers_count'] as num?)?.toInt() ??
-          (json['followersCount'] as num?)?.toInt() ??
-          (rawJson['followers_count'] as num?)?.toInt() ??
+      bio: asStringOrNull(json['bio'] ?? rawJson['bio']),
+      followersCount: asIntOrNull(json['followers_count']) ??
+          asIntOrNull(json['followersCount']) ??
+          asIntOrNull(rawJson['followers_count']) ??
           0,
-      followingCount: (json['following_count'] as num?)?.toInt() ??
-          (json['followingCount'] as num?)?.toInt() ??
-          (rawJson['following_count'] as num?)?.toInt() ??
+      followingCount: asIntOrNull(json['following_count']) ??
+          asIntOrNull(json['followingCount']) ??
+          asIntOrNull(rawJson['following_count']) ??
           0,
-      trackCount: (json['track_count'] as num?)?.toInt() ??
-          (json['trackCount'] as num?)?.toInt() ??
-          (json['upload_count'] as num?)?.toInt() ??
-          (rawJson['track_count'] as num?)?.toInt() ??
-          (rawJson['upload_count'] as num?)?.toInt() ??
+      trackCount: asIntOrNull(json['track_count']) ??
+          asIntOrNull(json['trackCount']) ??
+          asIntOrNull(json['upload_count']) ??
+          asIntOrNull(rawJson['track_count']) ??
+          asIntOrNull(rawJson['upload_count']) ??
           0,
-      playlistCount: (json['playlist_count'] as num?)?.toInt() ??
-          (json['playlistCount'] as num?)?.toInt() ??
-          (rawJson['playlist_count'] as num?)?.toInt() ??
+      playlistCount: asIntOrNull(json['playlist_count']) ??
+          asIntOrNull(json['playlistCount']) ??
+          asIntOrNull(rawJson['playlist_count']) ??
           0,
-      albumCount: (json['album_count'] as num?)?.toInt() ??
-          (json['albumCount'] as num?)?.toInt() ??
-          (rawJson['album_count'] as num?)?.toInt() ??
+      albumCount: asIntOrNull(json['album_count']) ??
+          asIntOrNull(json['albumCount']) ??
+          asIntOrNull(rawJson['album_count']) ??
           0,
-      isFollowing: json['is_following'] == true ||
-          json['isFollowing'] == true ||
-          rawJson['is_following'] == true,
-      isMutual: json['is_mutual'] == true ||
-          json['isMutual'] == true ||
-          rawJson['is_mutual'] == true,
-      channelTitle: (json['channel_title'] ??
+      isFollowing: asBool(json['is_following']) ||
+          asBool(json['isFollowing']) ||
+          asBool(rawJson['is_following']),
+      isMutual: asBool(json['is_mutual']) ||
+          asBool(json['isMutual']) ||
+          asBool(rawJson['is_mutual']),
+      channelTitle: asStringOrNull(json['channel_title'] ??
           json['channelTitle'] ??
-          rawJson['channel_title']) as String?,
+          rawJson['channel_title']),
     );
   }
 

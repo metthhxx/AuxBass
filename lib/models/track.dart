@@ -1,3 +1,5 @@
+import 'json_utils.dart';
+
 class Track {
   final int id;
   final String title;
@@ -6,6 +8,9 @@ class Track {
   final String? coverUrl;
   final String? albumName;
   final String? fileName;
+  /// Идентификатор файла в Telegram. Меняется при перезаливке аудио,
+  /// поэтому используется как версия в ключе дискового кэша (см. A10).
+  final String? telegramFileId;
   final int playCount;
   bool isLiked;
 
@@ -17,6 +22,7 @@ class Track {
     this.coverUrl,
     this.albumName,
     this.fileName,
+    this.telegramFileId,
     this.playCount = 0,
     this.isLiked = false,
   });
@@ -57,34 +63,33 @@ class Track {
   }
 
   factory Track.fromJson(Map<String, dynamic> json) {
-    String? cover = json['cover_url'] as String?;
-    String? album = json['album_name'] as String?;
+    // D6: толерантный разбор — смена типа на бэкенде не должна ронять список.
+    String? cover = asStringOrNull(json['cover_url']);
+    String? album = asStringOrNull(json['album_name']);
 
     if (json['album'] is Map) {
-      final albumMap = json['album'] as Map<String, dynamic>;
-      album ??= albumMap['name'] as String?;
-      cover ??= albumMap['cover_url'] as String?;
+      final albumMap = json['album'] as Map;
+      album ??= asStringOrNull(albumMap['name']);
+      cover ??= asStringOrNull(albumMap['cover_url']);
     }
 
     final rawPlayCount = json['play_count'] ?? json['plays'] ?? json['playCount'];
-    final parsedPlayCount = (rawPlayCount is num)
-        ? rawPlayCount.toInt()
-        : int.tryParse(rawPlayCount?.toString() ?? '') ?? 0;
+    final parsedPlayCount = asInt(rawPlayCount);
+
+    final rawTitle = asStringOrNull(json['title']);
+    final rawArtist = asStringOrNull(json['artist']);
 
     return Track(
-      id: json['id'] as int,
-      title: (json['title'] as String?)?.trim().isNotEmpty == true
-          ? (json['title'] as String).trim()
-          : (json['file_name'] as String? ?? 'Без названия'),
-      artist: (json['artist'] as String?)?.trim().isNotEmpty == true
-          ? (json['artist'] as String).trim()
-          : 'Неизвестный исполнитель',
-      duration: (json['duration'] as num?)?.toInt() ?? 0,
+      id: asInt(json['id']),
+      title: rawTitle ?? asStringOrNull(json['file_name']) ?? 'Без названия',
+      artist: rawArtist ?? 'Неизвестный исполнитель',
+      duration: asInt(json['duration']),
       coverUrl: cover,
       albumName: album,
-      fileName: json['file_name'] as String?,
+      fileName: asStringOrNull(json['file_name']),
+      telegramFileId: asStringOrNull(json['telegram_file_id']),
       playCount: parsedPlayCount,
-      isLiked: json['is_liked'] as bool? ?? false,
+      isLiked: asBool(json['is_liked']),
     );
   }
 
@@ -96,6 +101,7 @@ class Track {
     String? coverUrl,
     String? albumName,
     String? fileName,
+    String? telegramFileId,
     int? playCount,
     bool? isLiked,
   }) {
@@ -107,6 +113,7 @@ class Track {
       coverUrl: coverUrl ?? this.coverUrl,
       albumName: albumName ?? this.albumName,
       fileName: fileName ?? this.fileName,
+      telegramFileId: telegramFileId ?? this.telegramFileId,
       playCount: playCount ?? this.playCount,
       isLiked: isLiked ?? this.isLiked,
     );
@@ -121,6 +128,7 @@ class Track {
       'cover_url': coverUrl,
       'album_name': albumName,
       'file_name': fileName,
+      'telegram_file_id': telegramFileId,
       'play_count': playCount,
       'is_liked': isLiked,
     };

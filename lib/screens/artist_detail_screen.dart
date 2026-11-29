@@ -1,11 +1,14 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import '../models/artist.dart';
+import '../models/paged_tracks.dart';
 import '../models/track.dart';
+import '../services/api_exception.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
 import '../theme/app_theme.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/track_playing_builder.dart';
 import '../widgets/track_tile.dart';
 import 'album_detail_screen.dart';
 
@@ -26,16 +29,55 @@ class ArtistDetailScreen extends StatefulWidget {
 }
 
 class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
+  static const int _pageSize = 100;
+
   final ApiService _apiService = ApiService();
+  final ScrollController _scrollController = ScrollController();
+
   Artist? _artist;
   List<Track> _tracks = [];
+  int _tracksTotal = 0;
   bool _isLoading = true;
+  bool _isLoadingMore = false;
   String? _error;
+  String _searchQuery = '';
+  final TextEditingController _searchController = TextEditingController();
+
+  bool get _hasMoreTracks => _tracks.length < _tracksTotal;
+
+  /// Треки с учётом поиска по названию и исполнителю.
+  List<Track> get _visibleTracks {
+    if (_searchQuery.isEmpty) return _tracks;
+    final q = _searchQuery.toLowerCase();
+    return _tracks
+        .where((t) =>
+            t.title.toLowerCase().contains(q) ||
+            t.artist.toLowerCase().contains(q))
+        .toList();
+  }
 
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_onScroll);
     _loadArtist();
+  }
+
+  @override
+  void dispose() {
+    _scrollController.removeListener(_onScroll);
+    _scrollController.dispose();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final position = _scrollController.position;
+    // Догружаем заранее, чтобы список не «замирал» на краю.
+    if (position.pixels >= position.maxScrollExtent - 400) {
+      _loadMoreTracks();
+    }
   }
 
   Future<void> _loadArtist() async {
@@ -45,33 +87,67 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
     });
 
     try {
-      final infoFuture = _apiService.getArtistInfo(widget.artistName);
-      final tracksFuture = _apiService.getArtistTracks(widget.artistName);
-
-      final results = await Future.wait([infoFuture, tracksFuture]);
+      // Инфо и первая страница треков грузим параллельно.
+      final results = await Future.wait([
+        _apiService.getArtistInfo(widget.artistName),
+        _apiService.getArtistTracksPage(
+          widget.artistName,
+          limit: _pageSize,
+          offset: 0,
+        ),
+      ]);
       final artistInfo = results[0] as Artist;
-      final tracksList = results[1] as List<Track>;
+      final firstPage = results[1] as PagedTracks;
 
       if (mounted) {
         setState(() {
           _artist = artistInfo;
-          _tracks = tracksList;
+          _tracks = List<Track>.from(firstPage.items);
+          _tracksTotal = firstPage.total;
           _isLoading = false;
         });
       }
     } catch (e) {
       if (mounted) {
         setState(() {
-          _error = 'Не удалось загрузить данные исполнителя';
+          // Показываем реальную причину, а не безликое «не удалось».
+          _error = apiErrorMessage(e);
           _isLoading = false;
         });
       }
     }
   }
 
+  /// Догрузка следующей страницы треков исполнителя.
+  Future<void> _loadMoreTracks() async {
+    if (_isLoadingMore || _isLoading || !_hasMoreTracks) return;
+    setState(() => _isLoadingMore = true);
+
+    try {
+      final page = await _apiService.getArtistTracksPage(
+        widget.artistName,
+        limit: _pageSize,
+        offset: _tracks.length,
+      );
+      if (mounted) {
+        setState(() {
+          // Защита от дублей, если сервер отдал пересекающуюся страницу.
+          final known = _tracks.map((t) => t.id).toSet();
+          _tracks.addAll(page.items.where((t) => !known.contains(t.id)));
+          _tracksTotal = page.total;
+          _isLoadingMore = false;
+        });
+      }
+    } catch (_) {
+      // Тихо: первая страница уже на экране, догрузка не критична.
+      if (mounted) setState(() => _isLoadingMore = false);
+    }
+  }
+
   void _playAll({bool shuffle = false}) {
-    if (_tracks.isEmpty) return;
-    final list = List<Track>.from(_tracks);
+    final source = _visibleTracks;
+    if (source.isEmpty) return;
+    final list = List<Track>.from(source);
     if (shuffle) {
       list.shuffle();
     }
@@ -103,15 +179,25 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                 ? const Center(child: CircularProgressIndicator(color: AppTheme.accent))
                 : _error != null
                     ? Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(Icons.person_outline_rounded, size: 60, color: AppTheme.textMuted),
-                            const SizedBox(height: 12),
-                            Text(_error!, style: const TextStyle(color: AppTheme.textSecondary)),
-                            const SizedBox(height: 16),
-                            FilledButton.tonal(onPressed: _loadArtist, child: const Text('Повторить')),
-                          ],
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 32),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              const Icon(Icons.cloud_off_rounded, size: 60, color: AppTheme.textMuted),
+                              const SizedBox(height: 12),
+                              Text(
+                                _error!,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: AppTheme.textSecondary),
+                              ),
+                              const SizedBox(height: 16),
+                              FilledButton.tonal(
+                                onPressed: _loadArtist,
+                                child: const Text('Повторить'),
+                              ),
+                            ],
+                          ),
                         ),
                       )
                     : _buildContent(),
@@ -127,6 +213,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
     final avatar = artist.imageUrl ?? (_tracks.isNotEmpty ? _tracks.first.fullCoverUrl : null);
 
     return CustomScrollView(
+      controller: _scrollController,
       slivers: [
         // Шапка исполнителя
         SliverToBoxAdapter(
@@ -221,6 +308,43 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                     ),
                   ],
                 ),
+                if (_tracks.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: _searchController,
+                    onChanged: (val) =>
+                        setState(() => _searchQuery = val.trim()),
+                    textInputAction: TextInputAction.search,
+                    style: const TextStyle(
+                        color: AppTheme.textPrimary, fontSize: 14),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      hintText: 'Поиск трека у исполнителя...',
+                      hintStyle: const TextStyle(
+                          color: AppTheme.textMuted, fontSize: 13),
+                      prefixIcon: const Icon(Icons.search_rounded,
+                          color: AppTheme.accentLight, size: 20),
+                      suffixIcon: _searchQuery.isEmpty
+                          ? null
+                          : IconButton(
+                              icon: const Icon(Icons.clear_rounded,
+                                  color: AppTheme.textMuted, size: 18),
+                              onPressed: () {
+                                _searchController.clear();
+                                setState(() => _searchQuery = '');
+                              },
+                            ),
+                      filled: true,
+                      fillColor: AppTheme.bg2,
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 10),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -336,7 +460,11 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
           child: Padding(
             padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
             child: Text(
-              'Треки исполнителя (${_tracks.length})',
+              _searchQuery.isNotEmpty
+                  ? 'Найдено: ${_visibleTracks.length}'
+                  : _tracksTotal > _tracks.length
+                      ? 'Треки исполнителя (${_tracks.length} из $_tracksTotal)'
+                      : 'Треки исполнителя (${_tracks.length})',
               style: const TextStyle(
                 fontSize: 18,
                 fontWeight: FontWeight.bold,
@@ -355,29 +483,64 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
               ),
             ),
           )
+        else if (_visibleTracks.isEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 24),
+              child: Center(
+                child: Column(
+                  children: [
+                    const Icon(Icons.search_off_rounded, size: 48, color: AppTheme.bg4),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Ничего не найдено по запросу «$_searchQuery»',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppTheme.textMuted),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          )
         else
           SliverPadding(
             padding: const EdgeInsets.only(bottom: 24),
             sliver: SliverList(
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
-                  final track = _tracks[index];
-                  return ValueListenableBuilder<Track?>(
-                    valueListenable: widget.audioHandler.currentTrackNotifier,
-                    builder: (context, currentTrack, _) {
-                      final isPlaying = currentTrack?.id == track.id;
+                  final visible = _visibleTracks;
+                  final track = visible[index];
+                  return TrackPlayingBuilder(
+                    currentTrack: widget.audioHandler.currentTrackNotifier,
+                    trackId: track.id,
+                    builder: (context, isPlaying) {
                       return TrackTile(
                         track: track,
                         isPlaying: isPlaying,
                         audioHandler: widget.audioHandler,
                         onTap: () {
-                          widget.audioHandler.playTrackList(_tracks, index);
+                          widget.audioHandler.playTrackList(visible, index);
                         },
                       );
                     },
                   );
                 },
-                childCount: _tracks.length,
+                childCount: _visibleTracks.length,
+              ),
+            ),
+          ),
+
+        // Индикатор догрузки следующей страницы
+        if (_isLoadingMore)
+          const SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: 20),
+              child: Center(
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2.4, color: AppTheme.accent),
+                ),
               ),
             ),
           ),

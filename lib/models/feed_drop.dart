@@ -1,3 +1,4 @@
+import 'json_utils.dart';
 import 'social_user.dart';
 import 'track.dart';
 
@@ -41,10 +42,12 @@ class FeedDrop {
     }
 
     return FeedDrop(
-      id: json['id']?.toString() ?? DateTime.now().millisecondsSinceEpoch.toString(),
+      // D6: толерантный разбор.
+      id: asStringOrNull(json['id']) ??
+          DateTime.now().millisecondsSinceEpoch.toString(),
       uploader: user,
-      action: json['action'] as String? ?? 'добавил треки',
-      createdAt: json['created_at'] as String?,
+      action: asStringOrNull(json['action']) ?? 'добавил треки',
+      createdAt: asStringOrNull(json['created_at']),
       tracks: tracksList,
     );
   }

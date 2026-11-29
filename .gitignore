@@ -50,9 +50,16 @@ app.*.map.json
 # Android build & local
 .gradle/
 android/.gradle/
-android/local.properties
+android/build/
 android/app/build/
+android/local.properties
 *.apk
 *.zip
 *.tar.gz
+
+# Release signing — НИКОГДА не коммитить
+android/key.properties
+*.jks
+*.keystore
+*.p12
 

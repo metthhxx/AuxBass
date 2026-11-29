@@ -1,5 +1,6 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import '../models/track.dart';
 import '../screens/now_playing_screen.dart';
@@ -176,7 +177,10 @@ class MiniPlayer extends StatelessWidget {
                                   color: AppTheme.accentLight,
                                   size: 32,
                                 ),
+                                // F3: подпись для TalkBack.
+                                tooltip: isPlaying ? 'Пауза' : 'Воспроизвести',
                                 onPressed: () {
+                                  HapticFeedback.selectionClick();
                                   if (isPlaying) {
                                     audioHandler.pause();
                                   } else {
@@ -194,7 +198,11 @@ class MiniPlayer extends StatelessWidget {
                               color: AppTheme.textPrimary,
                               size: 26,
                             ),
-                            onPressed: () => audioHandler.skipToNext(),
+                            tooltip: 'Следующий трек',
+                            onPressed: () {
+                              HapticFeedback.selectionClick();
+                              audioHandler.skipToNext();
+                            },
                           ),
                         ],
                       ),

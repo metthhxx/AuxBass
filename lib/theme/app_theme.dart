@@ -18,7 +18,8 @@ class AppTheme {
   // Тексты
   static const Color textPrimary = Color(0xFFF1F5F1);  // High emphasis text
   static const Color textSecondary = Color(0xFFA5B2A7);// Medium emphasis text
-  static const Color textMuted = Color(0xFF707E72);
+  // Осветлён до контраста ≥4.5:1 на bg0/bg1 (WCAG AA для мелкого текста)
+  static const Color textMuted = Color(0xFF8A968C);
 
   static ThemeData get darkTheme {
     return ThemeData(

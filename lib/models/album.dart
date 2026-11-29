@@ -1,3 +1,4 @@
+import 'json_utils.dart';
 import 'track.dart';
 
 class Album {
@@ -49,15 +50,20 @@ class Album {
       }
     }
 
-    final tCount = (json['track_count'] as num?)?.toInt() ?? tracksList.length;
-    final totCount = (json['total_tracks'] as num?)?.toInt() ?? tCount;
+    // D6: толерантный разбор.
+    final tCount = asIntOrNull(json['track_count']) ?? tracksList.length;
+    final totCount = asIntOrNull(json['total_tracks']) ?? tCount;
 
     return Album(
       id: json['id'] ?? json['album_id'] ?? 0,
-      title: json['title'] as String? ?? json['name'] as String? ?? 'Без названия',
-      artist: json['artist'] as String? ?? json['artist_name'] as String? ?? 'Неизвестный исполнитель',
-      coverUrl: json['cover_url'] as String? ?? json['cover'] as String?,
-      year: (json['year'] as num?)?.toInt() ?? (json['release_year'] as num?)?.toInt(),
+      title: asStringOrNull(json['title']) ??
+          asStringOrNull(json['name']) ??
+          'Без названия',
+      artist: asStringOrNull(json['artist']) ??
+          asStringOrNull(json['artist_name']) ??
+          'Неизвестный исполнитель',
+      coverUrl: asStringOrNull(json['cover_url']) ?? asStringOrNull(json['cover']),
+      year: asIntOrNull(json['year']) ?? asIntOrNull(json['release_year']),
       trackCount: tCount,
       totalTracks: totCount,
       tracks: tracksList,

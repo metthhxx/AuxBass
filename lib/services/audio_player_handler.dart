@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
@@ -6,6 +7,8 @@ import 'package:just_audio/just_audio.dart';
 import '../models/track.dart';
 import 'api_service.dart';
 import 'audio_cache_service.dart';
+import 'playback_state_service.dart';
+import 'player_settings_service.dart';
 
 /// Глобальный обработчик воспроизведения аудио с поддержкой системных уведомлений
 class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
@@ -19,6 +22,15 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
   LoopMode _loopMode = LoopMode.off;
   int _sessionCounter = 0;
   int _lastPreloadedTrackId = -1;
+  /// Трек, для которого прелоад уже оценён. Не даёт пересчитывать
+  /// следующий трек и дёргать файловую систему на каждом тике позиции (A12).
+  int _preloadEvaluatedForTrackId = -1;
+  /// Исходный порядок очереди до включения shuffle — для восстановления (A4).
+  List<Track>? _originalQueue;
+  final Random _random = Random();
+  /// Счётчик подряд идущих сбоев загрузки/воспроизведения.
+  /// Нужен, чтобы не уйти в бесконечный цикл переключения битых треков.
+  int _consecutiveFailures = 0;
 
   final ValueNotifier<Track?> currentTrackNotifier = ValueNotifier<Track?>(null);
   final ValueNotifier<List<Track>> queueNotifier = ValueNotifier<List<Track>>([]);
@@ -35,11 +47,94 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
     _cacheService.init();
     _initAudioSession();
     _listenToPlayerEvents();
+    _restorePlaybackSession();
+  }
+
+  /// Восстанавливает очередь/трек/позицию после перезапуска приложения.
+  ///
+  /// Воспроизведение НЕ стартует автоматически: пользователь мог закрыть
+  /// приложение намеренно. Восстанавливаем только состояние очереди и
+  /// позицию, чтобы мини-плеер и «Сейчас играет» были готовы к нажатию Play.
+  Future<void> _restorePlaybackSession() async {
+    final snapshot = await PlaybackStateService.load();
+    if (snapshot == null || snapshot.isEmpty) return;
+    if (_queue.isNotEmpty) return; // пользователь уже что-то включил
+
+    _queue = List.from(snapshot.queue);
+    _currentIndex = snapshot.index;
+    _isShuffle = snapshot.shuffle;
+    _loopMode = snapshot.loopMode;
+    _originalQueue = null;
+    queueNotifier.value = List.unmodifiable(_queue);
+
+    final track = currentTrack;
+    if (track == null) return;
+    currentTrackNotifier.value = track;
+    mediaItem.add(
+      MediaItem(
+        id: track.id.toString(),
+        album: track.albumName ?? 'AuxBass',
+        title: track.title,
+        artist: track.artist,
+        duration: Duration(seconds: track.duration),
+        artUri: track.fullCoverUrl != null ? Uri.parse(track.fullCoverUrl!) : null,
+      ),
+    );
+    _broadcastState();
+
+    // Позицию применяем после того, как источник будет загружен.
+    // Если трек в кэше — грузим сразу, иначе откладываем до первого play().
+    _pendingRestorePosition = snapshot.position;
+    final cachedFile = _cacheService.getCachedFile(track.id, version: track.telegramFileId);
+    if (cachedFile != null) {
+      try {
+        await _player.setFilePath(cachedFile.path);
+        await _applyPendingRestorePosition();
+      } catch (e) {
+        debugPrint('[AudioPlayerHandler] Не удалось восстановить позицию: $e');
+      }
+    }
+  }
+
+  /// Позиция, которую нужно применить после загрузки источника.
+  Duration? _pendingRestorePosition;
+
+  Future<void> _applyPendingRestorePosition() async {
+    final pos = _pendingRestorePosition;
+    if (pos == null) return;
+    _pendingRestorePosition = null;
+    if (pos <= Duration.zero) return;
+    try {
+      await _player.seek(pos);
+    } catch (_) {}
+  }
+
+  /// Сохраняет текущую сессию в prefs (очередь, индекс, режимы).
+  void _persistSession({Duration? position}) {
+    PlaybackStateService.save(
+      queue: _queue,
+      index: _currentIndex,
+      position: position,
+      shuffle: _isShuffle,
+      loopMode: _loopMode,
+    );
   }
 
   Future<void> _initAudioSession() async {
     final session = await AudioSession.instance;
     await session.configure(const AudioSessionConfiguration.music());
+
+    // Восстанавливаем сохранённую пользователем громкость
+    try {
+      await _player.setVolume(PlayerSettingsService.volumeNotifier.value);
+    } catch (_) {}
+
+    // Выдернули наушники / отключилось Bluetooth-устройство — ставим на паузу,
+    // иначе звук продолжает играть из динамика телефона.
+    session.becomingNoisyEventStream.listen((_) {
+      debugPrint('[AudioPlayerHandler] becomingNoisy — пауза');
+      pause();
+    });
 
     // Обработка прерываний (звонки, другие приложения)
     session.interruptionEventStream.listen((event) {
@@ -56,7 +151,9 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
       } else {
         switch (event.type) {
           case AudioInterruptionType.duck:
-            _player.setVolume(1.0);
+            // Возвращаем пользовательскую громкость, а не жёсткую 1.0 —
+            // иначе после звонка плеер звучит громче, чем настроил пользователь.
+            _player.setVolume(PlayerSettingsService.volumeNotifier.value);
             break;
           case AudioInterruptionType.pause:
             // Не возобновляем воспроизведение автоматически при выходе из других приложений (TikTok и др.)
@@ -74,6 +171,9 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
 
     // Упреждающая предзагрузка следующего трека по мере воспроизведения текущего (бесшовный переход)
     _player.positionStream.listen((position) {
+      // Позиция для восстановления после перезапуска (с троттлингом).
+      PlaybackStateService.savePositionThrottled(position);
+
       final duration = _player.duration;
       if (duration != null && duration > Duration.zero) {
         final remaining = (duration - position).inSeconds;
@@ -88,17 +188,14 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
     _player.playerStateStream.listen((state) {
       _broadcastState();
       if (state.processingState == ProcessingState.completed) {
-        final pos = _player.position;
-        final dur = _player.duration;
-        // Переходим к следующему только если трек действительно доиграл до конца
-        final isFinished = dur != null && dur > Duration.zero && (dur - pos).inSeconds <= 3;
-        if (isFinished) {
-          if (_loopMode == LoopMode.one) {
-            seek(Duration.zero);
-            play();
-          } else {
-            skipToNext();
-          }
+        // ProcessingState.completed — единственный достоверный сигнал окончания.
+        // Раньше здесь была проверка «осталось ≤3 с», из-за которой при
+        // неточной длительности очередь вставала в конце трека.
+        if (_loopMode == LoopMode.one) {
+          seek(Duration.zero);
+          play();
+        } else {
+          skipToNext();
         }
       }
     });
@@ -160,7 +257,11 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
 
     _queue = List.from(tracks);
     _currentIndex = startIndex;
+    _consecutiveFailures = 0;
+    _originalQueue = null;
+    _preloadEvaluatedForTrackId = -1;
     queueNotifier.value = List.unmodifiable(_queue);
+    _persistSession(position: Duration.zero);
 
     await _loadAndPlayCurrentTrack();
   }
@@ -175,6 +276,7 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
       _queue.insert(_currentIndex + 1, track);
     }
     queueNotifier.value = List.unmodifiable(_queue);
+    _persistSession();
   }
 
   /// Добавить трек в конец очереди
@@ -187,6 +289,7 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
       _queue.add(track);
     }
     queueNotifier.value = List.unmodifiable(_queue);
+    _persistSession();
   }
 
   /// Воспроизведение одиночного трека
@@ -197,8 +300,11 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
     } else {
       _queue.insert(0, track);
       _currentIndex = 0;
-      queueNotifier.value = List.unmodifiable(_queue);
     }
+    // A5: очередь могла измениться (вставка) или индекс — UI очереди
+    // должен обновиться в обеих ветках, иначе он показывает устаревший список.
+    queueNotifier.value = List.unmodifiable(_queue);
+    _persistSession(position: Duration.zero);
     await _loadAndPlayCurrentTrack();
   }
 
@@ -228,7 +334,7 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
       await session.setActive(true);
 
       // 1. Проверяем локальный кэш треков для мгновенного старта без интернета/задержек
-      final cachedFile = _cacheService.getCachedFile(track.id);
+      final cachedFile = _cacheService.getCachedFile(track.id, version: track.telegramFileId);
       if (cachedFile != null) {
         debugPrint('[AudioPlayerHandler] ⚡ Мгновенный запуск трека ${track.id} из дискового кэша: ${cachedFile.path}');
         if (sessionId != _sessionCounter) return;
@@ -241,12 +347,18 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
         await _player.setUrl(streamUrl);
 
         // В фоне кэшируем трек на диск для будущих мгновенных запусков
-        _cacheService.cacheTrackInBackground(track.id, streamUrl);
+        _cacheService.cacheTrackInBackground(track.id, streamUrl, version: track.telegramFileId);
       }
 
       if (sessionId != _sessionCounter) return;
 
       await _player.play();
+
+      // Если это восстановление сессии — перематываем на сохранённую позицию.
+      await _applyPendingRestorePosition();
+
+      // Успешный старт — сбрасываем счётчик сбоев
+      _consecutiveFailures = 0;
 
       // Фиксируем воспроизведение (скробблинг)
       _apiService.recordPlay(track.id);
@@ -254,32 +366,81 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
       // Запускаем упреждающую предзагрузку следующего трека для бесшовного перехода
       _preloadNextTrack();
     } catch (e) {
-      debugPrint('[AudioPlayerHandler] Ошибка воспроизведения трека: $e');
-      // Не вызываем автоматический skipToNext в цикле, чтобы плеер не скакал по трекам
+      debugPrint('[AudioPlayerHandler] Ошибка воспроизведения трека ${track.id}: $e');
+      _consecutiveFailures++;
       _broadcastState();
+
+      // Защита от бесконечного цикла: если подряд упало столько же треков,
+      // сколько в очереди — считаем, что сеть/сервер недоступны, и останавливаемся.
+      if (_consecutiveFailures >= _queue.length) {
+        debugPrint('[AudioPlayerHandler] Все треки очереди недоступны — останавливаем воспроизведение');
+        _consecutiveFailures = 0;
+        await stop();
+        return;
+      }
+
+      // Пробуем следующий трек, чтобы один битый файл не блокировал всю очередь
+      final hasNext = _currentIndex + 1 < _queue.length ||
+          (_loopMode == LoopMode.all && _queue.length > 1);
+      if (hasNext) {
+        await skipToNext();
+      } else {
+        _consecutiveFailures = 0;
+        await stop();
+      }
     }
+  }
+
+  /// Индекс следующего трека с учётом shuffle и loop.
+  ///
+  /// `respectLoopOne` — для прелоада: при повторе одного трека «следующий» —
+  /// это он же. Для ручного `skipToNext` повтор одного игнорируется, иначе
+  /// кнопка «дальше» не работала бы.
+  int? _nextIndex({bool respectLoopOne = false}) {
+    if (_queue.isEmpty) return null;
+    if (respectLoopOne && _loopMode == LoopMode.one) return _currentIndex;
+
+    // A3: при shuffle следующий трек — случайный, отличный от текущего.
+    if (_isShuffle && _queue.length > 1) {
+      int next;
+      do {
+        next = _random.nextInt(_queue.length);
+      } while (next == _currentIndex);
+      return next;
+    }
+
+    if (_currentIndex >= 0 && _currentIndex + 1 < _queue.length) {
+      return _currentIndex + 1;
+    }
+    if (_loopMode == LoopMode.all) return 0;
+    return null;
   }
 
   /// Определение следующего трека в очереди с учетом Shuffle и LoopMode
   Track? _getNextTrack() {
-    if (_queue.isEmpty) return null;
-    if (_loopMode == LoopMode.one) return currentTrack;
-    if (_currentIndex >= 0 && _currentIndex + 1 < _queue.length) {
-      return _queue[_currentIndex + 1];
-    } else if (_loopMode == LoopMode.all && _queue.isNotEmpty) {
-      return _queue.first;
-    }
-    return null;
+    final idx = _nextIndex(respectLoopOne: true);
+    if (idx == null || idx < 0 || idx >= _queue.length) return null;
+    return _queue[idx];
   }
 
   /// Упреждающая фоновая предзагрузка следующего трека
   void _preloadNextTrack() {
+    final current = currentTrack;
+    if (current == null) return;
+    // A12: оцениваем прелоад один раз на трек, а не на каждом тике позиции.
+    if (_preloadEvaluatedForTrackId == current.id) return;
+
     final nextTrack = _getNextTrack();
     if (nextTrack == null || nextTrack.id == _lastPreloadedTrackId) return;
-    if (_cacheService.isCached(nextTrack.id)) return;
+    if (_cacheService.isCached(nextTrack.id, version: nextTrack.telegramFileId)) return;
 
+    _preloadEvaluatedForTrackId = current.id;
     _lastPreloadedTrackId = nextTrack.id;
-    _cacheService.preloadTrack(nextTrack.id, () => _apiService.getStreamUrl(nextTrack.id));
+    _cacheService.preloadTrack(
+      nextTrack.id,
+      () => _apiService.getStreamUrl(nextTrack.id),
+      version: nextTrack.telegramFileId,
+    );
   }
 
   @override
@@ -294,7 +455,15 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
 
   @override
   Future<void> stop() async {
+    _consecutiveFailures = 0;
     await _player.stop();
+    // Очередь сохраняем, но позицию сбрасываем — при следующем запуске
+    // трек начнётся с начала.
+    _persistSession(position: Duration.zero);
+    // Сбрасываем текущий трек, иначе мини-плеер и now-playing продолжают
+    // показывать остановленный трек как активный.
+    currentTrackNotifier.value = null;
+    mediaItem.add(null);
     playbackState.add(
       playbackState.value.copyWith(
         processingState: AudioProcessingState.idle,
@@ -311,13 +480,17 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
   Future<void> skipToNext() async {
     if (_queue.isEmpty) return;
 
-    if (_currentIndex + 1 < _queue.length) {
-      _currentIndex++;
-      await _loadAndPlayCurrentTrack();
-    } else if (_loopMode == LoopMode.all) {
-      _currentIndex = 0;
-      await _loadAndPlayCurrentTrack();
+    final next = _nextIndex();
+    if (next == null) {
+      // A8: конец очереди при выключенном повторе — останавливаемся и
+      // сбрасываем позицию, иначе UI остаётся в состоянии «играет», а звука нет.
+      await _player.pause();
+      await _player.seek(Duration.zero);
+      _broadcastState();
+      return;
     }
+    _currentIndex = next;
+    await _loadAndPlayCurrentTrack();
   }
 
   @override
@@ -327,6 +500,16 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
     // Если играем больше 3 секунд, то перемотка в начало
     if (_player.position.inSeconds > 3) {
       await seek(Duration.zero);
+      return;
+    }
+
+    if (_isShuffle && _queue.length > 1) {
+      int prev;
+      do {
+        prev = _random.nextInt(_queue.length);
+      } while (prev == _currentIndex);
+      _currentIndex = prev;
+      await _loadAndPlayCurrentTrack();
       return;
     }
 
@@ -342,16 +525,38 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
   /// Переключение режима перемешивания (Shuffle)
   void toggleShuffle() {
     _isShuffle = !_isShuffle;
-    if (_isShuffle && _queue.isNotEmpty) {
+    if (_isShuffle) {
+      if (_queue.isNotEmpty) {
+        // A4: запоминаем исходный порядок, чтобы выключение shuffle его вернуло.
+        _originalQueue = List.from(_queue);
+        final current = currentTrack;
+        _queue.shuffle(_random);
+        if (current != null) {
+          _queue.removeWhere((t) => t.id == current.id);
+          _queue.insert(0, current);
+          _currentIndex = 0;
+        }
+      }
+    } else {
       final current = currentTrack;
-      _queue.shuffle();
-      if (current != null) {
-        _queue.removeWhere((t) => t.id == current.id);
-        _queue.insert(0, current);
-        _currentIndex = 0;
+      final original = _originalQueue;
+      if (original != null && original.isNotEmpty) {
+        final originalIds = original.map((t) => t.id).toSet();
+        final restored = List<Track>.from(original);
+        // Треки, добавленные во время shuffle, не теряем — дописываем в конец.
+        for (final t in _queue) {
+          if (!originalIds.contains(t.id)) restored.add(t);
+        }
+        _queue = restored;
+        _originalQueue = null;
+        if (current != null) {
+          final idx = _queue.indexWhere((t) => t.id == current.id);
+          _currentIndex = idx >= 0 ? idx : 0;
+        }
       }
     }
     queueNotifier.value = List.unmodifiable(_queue);
+    _persistSession();
   }
 
   /// Переключение режима повтора (Выкл -> Все -> Один)
@@ -367,5 +572,6 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
         _loopMode = LoopMode.off;
         break;
     }
+    _persistSession();
   }
 }

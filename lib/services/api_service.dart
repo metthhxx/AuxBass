@@ -3,16 +3,21 @@ import '../models/album.dart';
 import '../models/artist.dart';
 import '../models/feed_drop.dart';
 import '../models/global_user.dart';
+import '../models/json_utils.dart';
 import '../models/music_tag.dart';
+import '../models/paged_artists.dart';
 import '../models/paged_tracks.dart';
 import '../models/playlist.dart';
 import '../models/social_user.dart';
 import '../models/track.dart';
+import 'api_cache.dart';
+import 'api_exception.dart';
 import 'auth_service.dart';
 
 class ApiService {
   static const String baseUrl = 'https://aux.ganj4craft.ru/api';
   final AuthService _authService = AuthService();
+  final ApiCache _cache = ApiCache.instance;
   late final Dio _dio;
 
   ApiService() {
@@ -60,7 +65,35 @@ class ApiService {
         items: items,
       );
     } catch (e) {
-      throw Exception('Не удалось загрузить библиотеку: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить библиотеку.');
+    }
+  }
+
+  /// Получение одной страницы любимых (лайкнутых) треков (макс 100).
+  ///
+  /// Нужен для ленивой подгрузки: главный экран больше не выкачивает
+  /// сразу все страницы лайков, а берёт по одной при прокрутке.
+  Future<PagedTracks> getLikedTracksPage({int page = 1, int perPage = 100}) async {
+    try {
+      final response = await _dio.get(
+        '/tracks/liked',
+        queryParameters: {'page': page, 'per_page': perPage},
+      );
+      final items = _parseTracks(response.data);
+      for (final t in items) {
+        t.isLiked = true;
+      }
+      final total = (response.data is Map && response.data['total'] != null)
+          ? (response.data['total'] as num).toInt()
+          : items.length;
+      return PagedTracks(
+        total: total,
+        page: page,
+        perPage: perPage,
+        items: items,
+      );
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить любимые треки.');
     }
   }
 
@@ -132,21 +165,31 @@ class ApiService {
       }
       return all;
     } catch (e) {
-      throw Exception('Не удалось загрузить любимые треки: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить любимые треки.');
     }
   }
 
-  /// Получение истории прослушиваний (до 100 треков)
-  Future<List<Track>> getHistoryTracks({int limit = 100}) async {
-    try {
-      final response = await _dio.get(
-        '/tracks/history',
-        queryParameters: {'limit': limit},
-      );
-      return _parseTracks(response.data);
-    } catch (e) {
-      throw Exception('Не удалось загрузить историю: $e');
-    }
+  /// Получение истории прослушиваний.
+  ///
+  /// Сервер принимает `limit` до 200 — раньше клиент молча обрезал историю
+  /// на 100 записях, и «старые» прослушивания просто исчезали.
+  Future<List<Track>> getHistoryTracks({int limit = 200, bool forceRefresh = false}) {
+    final safeLimit = limit.clamp(1, 200);
+    return _cache.get<List<Track>>(
+      'history:$safeLimit',
+      forceRefresh: forceRefresh,
+      loader: () async {
+        try {
+          final response = await _dio.get(
+            '/tracks/history',
+            queryParameters: {'limit': safeLimit},
+          );
+          return _parseTracks(response.data);
+        } catch (e) {
+          throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить историю.');
+        }
+      },
+    );
   }
 
   /// Получение страницы глобального каталога треков (с метаданными total, page, perPage)
@@ -167,7 +210,7 @@ class ApiService {
         items: items,
       );
     } catch (e) {
-      throw Exception('Не удалось загрузить глобальные треки: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить глобальные треки.');
     }
   }
 
@@ -195,7 +238,7 @@ class ApiService {
         items: items,
       );
     } catch (e) {
-      throw Exception('Ошибка поиска по сайту: $e');
+      throw ApiException.from(e, fallbackMessage: 'Ошибка поиска по сайту.');
     }
   }
 
@@ -233,43 +276,59 @@ class ApiService {
     }
   }
 
-  /// Получение списка плейлистов пользователя
-  Future<List<Playlist>> getPlaylists() async {
-    try {
-      final response = await _dio.get('/playlists');
-      if (response.data is List) {
-        return (response.data as List)
-            .map((p) => Playlist.fromJson(p as Map<String, dynamic>))
-            .toList();
-      }
-      if (response.data is Map && response.data['items'] is List) {
-        return (response.data['items'] as List)
-            .map((p) => Playlist.fromJson(p as Map<String, dynamic>))
-            .toList();
-      }
-      return [];
-    } catch (e) {
-      return [];
-    }
+  /// Получение списка плейлистов пользователя.
+  ///
+  /// Результат кешируется на [ApiCache.defaultTtl]: переключение вкладок
+  /// больше не дёргает сервер за одним и тем же списком.
+  Future<List<Playlist>> getPlaylists({bool forceRefresh = false}) {
+    return _cache.get<List<Playlist>>(
+      'playlists',
+      forceRefresh: forceRefresh,
+      loader: () async {
+        try {
+          final response = await _dio.get('/playlists');
+          if (response.data is List) {
+            return (response.data as List)
+                .map((p) => Playlist.fromJson(p as Map<String, dynamic>))
+                .toList();
+          }
+          if (response.data is Map && response.data['items'] is List) {
+            return (response.data['items'] as List)
+                .map((p) => Playlist.fromJson(p as Map<String, dynamic>))
+                .toList();
+          }
+          return <Playlist>[];
+        } catch (e) {
+          throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить плейлисты.');
+        }
+      },
+    );
   }
 
-  /// Получение треков конкретного плейлиста
-  Future<List<Track>> getPlaylistTracks(int playlistId) async {
-    try {
-      final response = await _dio.get('/playlists/$playlistId');
-      return _parseTracks(response.data);
-    } catch (e) {
-      throw Exception('Не удалось загрузить треки плейлиста: $e');
-    }
+  /// Получение треков конкретного плейлиста (с TTL-кешем).
+  Future<List<Track>> getPlaylistTracks(int playlistId, {bool forceRefresh = false}) {
+    return _cache.get<List<Track>>(
+      'playlist_tracks:$playlistId',
+      forceRefresh: forceRefresh,
+      loader: () async {
+        try {
+          final response = await _dio.get('/playlists/$playlistId');
+          return _parseTracks(response.data);
+        } catch (e) {
+          throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить треки плейлиста.');
+        }
+      },
+    );
   }
 
   /// Создание нового плейлиста
   Future<Playlist> createPlaylist(String name) async {
     try {
       final response = await _dio.post('/playlists', data: {'name': name});
+      _cache.invalidatePrefix('playlists');
       return Playlist.fromJson(response.data);
     } catch (e) {
-      throw Exception('Не удалось создать плейлист: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось создать плейлист.');
     }
   }
 
@@ -277,9 +336,11 @@ class ApiService {
   Future<Playlist> updatePlaylist(int playlistId, String name) async {
     try {
       final response = await _dio.put('/playlists/$playlistId', data: {'name': name});
+      _cache.invalidatePrefix('playlists');
+      _cache.invalidate('playlist_tracks:$playlistId');
       return Playlist.fromJson(response.data);
     } catch (e) {
-      throw Exception('Не удалось обновить плейлист: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось обновить плейлист.');
     }
   }
 
@@ -287,9 +348,11 @@ class ApiService {
   Future<bool> deletePlaylist(int playlistId) async {
     try {
       await _dio.delete('/playlists/$playlistId');
+      _cache.invalidatePrefix('playlists');
+      _cache.invalidate('playlist_tracks:$playlistId');
       return true;
     } catch (e) {
-      throw Exception('Не удалось удалить плейлист: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось удалить плейлист.');
     }
   }
 
@@ -297,9 +360,11 @@ class ApiService {
   Future<bool> addTrackToPlaylist(int playlistId, int trackId) async {
     try {
       await _dio.post('/playlists/$playlistId/tracks', data: {'track_id': trackId});
+      _cache.invalidatePrefix('playlists');
+      _cache.invalidate('playlist_tracks:$playlistId');
       return true;
     } catch (e) {
-      throw Exception('Не удалось добавить трек в плейлист: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось добавить трек в плейлист.');
     }
   }
 
@@ -307,9 +372,11 @@ class ApiService {
   Future<bool> removeTrackFromPlaylist(int playlistId, int trackId) async {
     try {
       await _dio.delete('/playlists/$playlistId/tracks/$trackId');
+      _cache.invalidatePrefix('playlists');
+      _cache.invalidate('playlist_tracks:$playlistId');
       return true;
     } catch (e) {
-      throw Exception('Не удалось убрать трек из плейлиста: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось убрать трек из плейлиста.');
     }
   }
 
@@ -317,37 +384,54 @@ class ApiService {
   Future<bool> reorderPlaylistTracks(int playlistId, List<int> trackIds) async {
     try {
       await _dio.put('/playlists/$playlistId/reorder', data: {'track_ids': trackIds});
+      _cache.invalidate('playlist_tracks:$playlistId');
       return true;
     } catch (e) {
-      throw Exception('Не удалось изменить порядок треков: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось изменить порядок треков.');
     }
   }
 
-  /// Получение списка пользователей / авторов с сайта
-  Future<List<GlobalUser>> getGlobalUsers({int limit = 50}) async {
-    try {
-      final response = await _dio.get('/tracks/global/users', queryParameters: {'limit': limit});
-      if (response.data is List) {
-        return (response.data as List)
-            .map((u) => GlobalUser.fromJson(u as Map<String, dynamic>))
-            .toList();
-      }
-      return [];
-    } catch (e) {
-      throw Exception('Не удалось загрузить пользователей: $e');
-    }
+  /// Получение списка пользователей / авторов с сайта.
+  ///
+  /// Сервер отдаёт максимум 100 — поднимаем дефолт с 50 до потолка,
+  /// чтобы в «Кентах» не пропадала половина авторов.
+  Future<List<GlobalUser>> getGlobalUsers({int limit = 100, bool forceRefresh = false}) {
+    final safeLimit = limit.clamp(1, 100);
+    return _cache.get<List<GlobalUser>>(
+      'global_users:$safeLimit',
+      forceRefresh: forceRefresh,
+      loader: () async {
+        try {
+          final response = await _dio.get(
+            '/tracks/global/users',
+            queryParameters: {'limit': safeLimit},
+          );
+          if (response.data is List) {
+            return (response.data as List)
+                .map((u) => GlobalUser.fromJson(u as Map<String, dynamic>))
+                .toList();
+          }
+          return <GlobalUser>[];
+        } catch (e) {
+          throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить пользователей.');
+        }
+      },
+    );
   }
 
-  /// Получение треков, загруженных конкретным пользователем
-  Future<List<Track>> getUserTracks(int userId, {int limit = 100}) async {
+  /// Получение треков, загруженных конкретным пользователем.
+  ///
+  /// Сервер принимает `limit` до 200 — профиль автора больше не обрезается
+  /// на сотне треков.
+  Future<List<Track>> getUserTracks(int userId, {int limit = 200}) async {
     try {
       final response = await _dio.get(
         '/tracks/global/users/$userId/tracks',
-        queryParameters: {'limit': limit},
+        queryParameters: {'limit': limit.clamp(1, 200)},
       );
       return _parseTracks(response.data);
     } catch (e) {
-      throw Exception('Не удалось загрузить треки пользователя: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить треки пользователя.');
     }
   }
 
@@ -394,7 +478,7 @@ class ApiService {
       }
       return 'https://aux.ganj4craft.ru$relativeUrl';
     } catch (e) {
-      throw Exception('Не удалось получить поток аудио: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось получить поток аудио.');
     }
   }
 
@@ -416,9 +500,116 @@ class ApiService {
         return true;
       }
     } catch (e) {
-      throw Exception('Не удалось обновить статус лайка: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось обновить статус лайка.');
     }
   }
+
+  /// Поставить дизлайк (трек исключается из рекомендаций и автоочереди).
+  Future<void> dislikeTrack(int trackId) async {
+    try {
+      await _dio.post('/tracks/$trackId/dislike');
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось поставить дизлайк.');
+    }
+  }
+
+  /// Убрать трек из своей медиатеки (и из канала-зеркала).
+  Future<bool> removeTrackFromLibrary(int trackId) async {
+    try {
+      await _dio.delete('/tracks/$trackId/remove-from-library');
+      _cache.invalidatePrefix('albums');
+      _cache.invalidatePrefix('artists');
+      _cache.invalidatePrefix('library');
+      _cache.invalidatePrefix('liked');
+      return true;
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось убрать трек из медиатеки.');
+    }
+  }
+
+  /// Получить один трек по id (для deep links и восстановления).
+  Future<Track> getTrack(int trackId) async {
+    try {
+      final response = await _dio.get('/tracks/$trackId');
+      final data = response.data;
+      if (data is Map<String, dynamic>) {
+        return Track.fromJson(data);
+      }
+      throw const ApiException(
+        ApiErrorKind.unknown,
+        'Некорректный ответ сервера для трека.',
+      );
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить трек.');
+    }
+  }
+
+  /// Обновить метаданные трека (название / исполнитель / альбом / жанр).
+  Future<Track> updateTrack(
+    int trackId, {
+    String? title,
+    String? artist,
+    String? album,
+    String? genre,
+  }) async {
+    try {
+      final body = <String, dynamic>{};
+      if (title != null) body['title'] = title;
+      if (artist != null) body['artist'] = artist;
+      if (album != null) body['album'] = album;
+      if (genre != null) body['genre'] = genre;
+      final response = await _dio.put('/tracks/$trackId', data: body);
+      final data = response.data;
+      if (data is Map<String, dynamic>) {
+        _cache.invalidatePrefix('albums');
+        _cache.invalidatePrefix('artists');
+        return Track.fromJson(data);
+      }
+      throw const ApiException(
+        ApiErrorKind.unknown,
+        'Некорректный ответ сервера при обновлении трека.',
+      );
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось обновить трек.');
+    }
+  }
+
+  /// Найти (или создать) альбом для трека — для перехода «К альбому».
+  Future<int?> resolveAlbumIdForTrack(int trackId) async {
+    try {
+      final response = await _dio.get(
+        '/albums/resolve',
+        queryParameters: {'track_id': trackId},
+      );
+      final data = response.data;
+      if (data is Map && data['album_id'] != null) {
+        return (data['album_id'] as num).toInt();
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Получить плейлист по id (для deep links).
+  Future<Playlist> getPlaylist(int playlistId) async {
+    try {
+      final response = await _dio.get('/playlists/$playlistId');
+      final data = response.data;
+      if (data is Map<String, dynamic>) {
+        return Playlist.fromJson(data);
+      }
+      throw const ApiException(
+        ApiErrorKind.unknown,
+        'Некорректный ответ сервера для плейлиста.',
+      );
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить плейлист.');
+    }
+  }
+
+  /// Сбросить весь кеш списков (выход из аккаунта, ручное обновление).
+  void clearCache() => _cache.clear();
 
   List<Track> _parseTracks(dynamic data) {
     if (data is Map && data.containsKey('items') && data['items'] is List) {
@@ -460,9 +651,11 @@ class ApiService {
       if (scope == 'following') {
         try {
           return await getSocialFeed(scope: 'global', page: page, perPage: perPage);
-        } catch (_) {}
+        } catch (_) {
+          // Глобальная лента тоже недоступна — сообщаем наверх.
+        }
       }
-      return [];
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить ленту.');
     }
   }
 
@@ -475,8 +668,8 @@ class ApiService {
           ? data['items'] as List
           : (data is List ? data : []);
       return list.map((u) => SocialUser.fromJson(u as Map<String, dynamic>)).toList();
-    } catch (_) {
-      return [];
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить подписки.');
     }
   }
 
@@ -489,8 +682,8 @@ class ApiService {
           ? data['items'] as List
           : (data is List ? data : []);
       return list.map((u) => SocialUser.fromJson(u as Map<String, dynamic>)).toList();
-    } catch (_) {
-      return [];
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить подписчиков.');
     }
   }
 
@@ -506,8 +699,8 @@ class ApiService {
           ? data['items'] as List
           : (data is List ? data : []);
       return list.map((u) => SocialUser.fromJson(u as Map<String, dynamic>)).toList();
-    } catch (_) {
-      return [];
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось выполнить поиск пользователей.');
     }
   }
 
@@ -516,8 +709,8 @@ class ApiService {
     try {
       await _dio.post('/social/follow', data: {'user_id': userId});
       return true;
-    } catch (_) {
-      return false;
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось подписаться.');
     }
   }
 
@@ -526,8 +719,8 @@ class ApiService {
     try {
       await _dio.post('/social/unfollow', data: {'user_id': userId});
       return true;
-    } catch (_) {
-      return false;
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось отписаться.');
     }
   }
 
@@ -538,7 +731,7 @@ class ApiService {
       final data = response.data is Map ? response.data as Map<String, dynamic> : <String, dynamic>{};
       return SocialUser.fromJson(data);
     } catch (e) {
-      throw Exception('Не удалось загрузить профиль пользователя: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить профиль пользователя.');
     }
   }
 
@@ -551,6 +744,8 @@ class ApiService {
       );
       return _parseTracks(response.data);
     } catch (_) {
+      // Эндпоинт медиатеки мог быть недоступен — пробуем альтернативный.
+      // Если и он упадёт, ApiException уйдёт наверх.
       return getUserTracks(userId, limit: perPage);
     }
   }
@@ -564,8 +759,8 @@ class ApiService {
           ? data['items'] as List
           : (data is List ? data : []);
       return list.map((a) => Album.fromJson(a as Map<String, dynamic>)).toList();
-    } catch (_) {
-      return [];
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить альбомы пользователя.');
     }
   }
 
@@ -578,8 +773,8 @@ class ApiService {
           ? data['items'] as List
           : (data is List ? data : []);
       return list.map((p) => Playlist.fromJson(p as Map<String, dynamic>)).toList();
-    } catch (_) {
-      return [];
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить плейлисты пользователя.');
     }
   }
 
@@ -587,8 +782,16 @@ class ApiService {
   // 2. АЛЬБОМЫ И АРТИСТЫ (КАТАЛОГ)
   // ==========================================
 
-  /// Список альбомов (scope: 'library' или 'global')
-  Future<List<Album>> getAlbums({String scope = 'library'}) async {
+  /// Список альбомов (scope: 'library' или 'global') с TTL-кешем.
+  Future<List<Album>> getAlbums({String scope = 'library', bool forceRefresh = false}) {
+    return _cache.get<List<Album>>(
+      'albums:$scope',
+      forceRefresh: forceRefresh,
+      loader: () => _fetchAlbums(scope),
+    );
+  }
+
+  Future<List<Album>> _fetchAlbums(String scope) async {
     try {
       final response = await _dio.get('/albums', queryParameters: {'scope': scope});
       final data = response.data;
@@ -597,16 +800,18 @@ class ApiService {
           : (data is List ? data : []);
       if (list.isEmpty && scope == 'library') {
         // Fallback к глобальным альбомам
-        return await getAlbums(scope: 'global');
+        return await _fetchAlbums('global');
       }
       return list.map((a) => Album.fromJson(a as Map<String, dynamic>)).toList();
     } catch (e) {
       if (scope == 'library') {
         try {
-          return await getAlbums(scope: 'global');
-        } catch (_) {}
+          return await _fetchAlbums('global');
+        } catch (_) {
+          // Глобальный каталог тоже недоступен — сообщаем наверх.
+        }
       }
-      return [];
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить альбомы.');
     }
   }
 
@@ -626,29 +831,87 @@ class ApiService {
       final data = response.data is Map ? response.data as Map<String, dynamic> : <String, dynamic>{};
       return Album.fromJson(data);
     } catch (e) {
-      throw Exception('Не удалось загрузить альбом: $e');
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить альбом.');
     }
   }
 
-  /// Список артистов (scope: 'library' или 'global')
-  Future<List<Artist>> getArtists({String scope = 'library'}) async {
+  /// Максимальный `limit`, который принимает сервер для списка артистов.
+  /// У своей медиатеки лимит выше (500), у глобального каталога — 100.
+  static int _artistLimitCap(String scope) => scope == 'global' ? 100 : 500;
+
+  /// Список артистов (scope: 'library' или 'global').
+  ///
+  /// [limit] и [offset] позволяют листать каталог постранично вместо
+  /// жёсткого обрезания на 150 записях.
+  Future<List<Artist>> getArtists({
+    String scope = 'library',
+    int limit = 150,
+    int offset = 0,
+    bool forceRefresh = false,
+  }) {
+    final safeLimit = limit.clamp(1, _artistLimitCap(scope));
+    return _cache.get<List<Artist>>(
+      'artists:$scope:$safeLimit:$offset',
+      forceRefresh: forceRefresh,
+      loader: () => _fetchArtists(scope, safeLimit, offset),
+    );
+  }
+
+  Future<List<Artist>> _fetchArtists(String scope, int safeLimit, int offset) async {
     try {
-      final response = await _dio.get('/artists', queryParameters: {'scope': scope, 'limit': 150});
+      final response = await _dio.get(
+        '/artists',
+        queryParameters: {'scope': scope, 'limit': safeLimit, 'offset': offset},
+      );
       final data = response.data;
       final list = (data is Map && data['items'] is List)
           ? data['items'] as List
           : (data is List ? data : []);
-      if (list.isEmpty && scope == 'library') {
-        return await getArtists(scope: 'global');
+      if (list.isEmpty && scope == 'library' && offset == 0) {
+        return await _fetchArtists('global', safeLimit, 0);
       }
       return list.map((a) => Artist.fromJson(a as Map<String, dynamic>)).toList();
-    } catch (_) {
-      if (scope == 'library') {
+    } catch (e) {
+      if (scope == 'library' && offset == 0) {
         try {
-          return await getArtists(scope: 'global');
-        } catch (_) {}
+          return await _fetchArtists('global', safeLimit, 0);
+        } catch (_) {
+          // Глобальный каталог тоже недоступен — сообщаем наверх.
+        }
       }
-      return [];
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить исполнителей.');
+    }
+  }
+
+  /// Страница артистов вместе с общим количеством — для ленивой подгрузки.
+  Future<PagedArtists> getArtistsPage({
+    String scope = 'library',
+    int limit = 50,
+    int offset = 0,
+  }) async {
+    final safeLimit = limit.clamp(1, _artistLimitCap(scope));
+    try {
+      final response = await _dio.get(
+        '/artists',
+        queryParameters: {'scope': scope, 'limit': safeLimit, 'offset': offset},
+      );
+      final data = response.data;
+      final list = (data is Map && data['items'] is List)
+          ? data['items'] as List
+          : (data is List ? data : []);
+      final total = (data is Map && data['total'] != null)
+          ? (data['total'] as num).toInt()
+          : list.length;
+      return PagedArtists(
+        total: total,
+        offset: offset,
+        limit: safeLimit,
+        items: list
+            .map((a) => Artist.fromJson(a as Map<String, dynamic>))
+            .toList(),
+      );
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить исполнителей.');
     }
   }
 
@@ -668,22 +931,56 @@ class ApiService {
       }
       final data = response.data is Map ? response.data as Map<String, dynamic> : <String, dynamic>{};
       return Artist.fromJson(data);
-    } catch (_) {
-      return Artist(name: artistName);
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить данные исполнителя.');
     }
   }
 
-  /// Треки конкретного артиста
-  Future<List<Track>> getArtistTracks(String artistName, {String scope = 'library', int limit = 100}) async {
+  /// Треки конкретного артиста.
+  ///
+  /// [offset] позволяет догружать треки порциями: сервер отдаёт не больше
+  /// 100 записей за раз, а у плодовитых исполнителей их сотни.
+  Future<List<Track>> getArtistTracks(
+    String artistName, {
+    String scope = 'library',
+    int limit = 100,
+    int offset = 0,
+  }) async {
+    final paged = await getArtistTracksPage(
+      artistName,
+      scope: scope,
+      limit: limit,
+      offset: offset,
+    );
+    return paged.items;
+  }
+
+  /// Страница треков артиста с общим количеством — для ленивой подгрузки.
+  Future<PagedTracks> getArtistTracksPage(
+    String artistName, {
+    String scope = 'library',
+    int limit = 100,
+    int offset = 0,
+  }) async {
+    final safeLimit = limit.clamp(1, 100);
     try {
       final encoded = Uri.encodeComponent(artistName);
       final response = await _dio.get(
         '/artists/$encoded/tracks',
-        queryParameters: {'scope': scope, 'limit': limit},
+        queryParameters: {'scope': scope, 'limit': safeLimit, 'offset': offset},
       );
-      return _parseTracks(response.data);
-    } catch (_) {
-      return [];
+      final items = _parseTracks(response.data);
+      final total = (response.data is Map && response.data['total'] != null)
+          ? (response.data['total'] as num).toInt()
+          : items.length;
+      return PagedTracks(
+        total: total,
+        page: (offset ~/ safeLimit) + 1,
+        perPage: safeLimit,
+        items: items,
+      );
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить треки исполнителя.');
     }
   }
 
@@ -691,9 +988,12 @@ class ApiService {
   Future<bool> addTrackToLibrary(int trackId) async {
     try {
       await _dio.post('/tracks/$trackId/add-to-library');
+      // Медиатека изменилась — сбрасываем кеш альбомов и исполнителей.
+      _cache.invalidatePrefix('albums');
+      _cache.invalidatePrefix('artists');
       return true;
-    } catch (_) {
-      return false;
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось добавить трек в медиатеку.');
     }
   }
 
@@ -719,15 +1019,27 @@ class ApiService {
     }
   }
 
-  /// Получить список жанров
+  /// Получить список жанров (D9: раньше метод был мёртвым кодом).
+  ///
+  /// Бэкенд отдаёт массив объектов `{name, track_count, cover_url}`, а не
+  /// строк — прежняя реализация делала `e.toString()` и превращала жанры
+  /// в `"{name: phonk, ...}"`. Теперь корректно достаём `name` и
+  /// поддерживаем оба формата (объекты и голые строки).
   Future<List<String>> getGenres({String scope = 'global'}) async {
     try {
       final response = await _dio.get('/tracks/genres', queryParameters: {'scope': scope});
       final data = response.data;
       final list = (data is Map && data['genres'] is List)
           ? data['genres'] as List
-          : (data is List ? data : []);
-      return list.map((e) => e.toString()).toList();
+          : (data is List ? data : <dynamic>[]);
+      final genres = <String>[];
+      for (final item in list) {
+        final name = item is Map
+            ? asStringOrNull(item['name'] ?? item['genre'])
+            : asStringOrNull(item);
+        if (name != null && !genres.contains(name)) genres.add(name);
+      }
+      return genres;
     } catch (_) {
       return [];
     }
