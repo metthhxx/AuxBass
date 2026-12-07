@@ -577,6 +577,15 @@ class ApiService {
     } catch (_) {}
   }
 
+  /// Отправить трек пользователю в личку через Telegram-бота
+  Future<void> sendTrackToTelegram(int trackId) async {
+    try {
+      await _dio.post('/player/download/$trackId');
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось отправить трек в Telegram.');
+    }
+  }
+
   /// Поставить или убрать лайк с трека
   Future<bool> toggleLike(int trackId, bool currentlyLiked) async {
     try {

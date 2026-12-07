@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -17,6 +18,9 @@ class ScrollImageScope extends InheritedNotifier<ValueListenable<bool>> {
 }
 
 class ScrollAwareImage extends StatefulWidget {
+  static final LinkedHashSet<String> _loadedUrls = LinkedHashSet<String>();
+  static const int _maxTrackedUrls = 600;
+
   final String imageUrl;
   final int? memCacheWidth;
   final int? memCacheHeight;
@@ -37,6 +41,14 @@ class ScrollAwareImage extends StatefulWidget {
     required this.placeholder,
     required this.errorWidget,
   });
+
+  static void markLoaded(String url) {
+    if (_loadedUrls.contains(url)) return;
+    if (_loadedUrls.length >= _maxTrackedUrls) {
+      _loadedUrls.remove(_loadedUrls.first);
+    }
+    _loadedUrls.add(url);
+  }
 
   @override
   State<ScrollAwareImage> createState() => _ScrollAwareImageState();
@@ -70,11 +82,13 @@ class _ScrollAwareImageState extends State<ScrollAwareImage> {
 
   @override
   Widget build(BuildContext context) {
-    final deferByScope = ScrollImageScope.isFastScrolling(context);
-    final deferByFling = Scrollable.recommendDeferredLoadingForContext(context);
-
-    if (deferByScope || deferByFling) {
-      return widget.placeholder;
+    final alreadyLoaded = ScrollAwareImage._loadedUrls.contains(widget.imageUrl);
+    if (!alreadyLoaded) {
+      final deferByScope = ScrollImageScope.isFastScrolling(context);
+      final deferByFling = Scrollable.recommendDeferredLoadingForContext(context);
+      if (deferByScope || deferByFling) {
+        return widget.placeholder;
+      }
     }
 
     return CachedNetworkImage(
@@ -84,6 +98,10 @@ class _ScrollAwareImageState extends State<ScrollAwareImage> {
       maxWidthDiskCache: widget.maxWidthDiskCache,
       maxHeightDiskCache: widget.maxHeightDiskCache,
       fit: widget.fit,
+      imageBuilder: (context, imageProvider) {
+        ScrollAwareImage.markLoaded(widget.imageUrl);
+        return Image(image: imageProvider, fit: widget.fit);
+      },
       placeholder: (_, __) => widget.placeholder,
       errorWidget: (_, __, ___) => widget.errorWidget,
     );

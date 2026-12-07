@@ -1,6 +1,5 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import '../models/album.dart';
 import '../models/playlist.dart';
 import '../models/track.dart';
@@ -11,6 +10,7 @@ import '../services/api_exception.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
 import '../theme/app_theme.dart';
+import 'share_sheet.dart';
 import 'track_edit_dialog.dart';
 
 /// Полноценное контекстное меню трека.
@@ -166,13 +166,20 @@ class TrackActionSheet extends StatefulWidget {
               ),
               ListTile(
                 leading: const Icon(Icons.share_rounded, color: AppTheme.accentLight),
-                title: const Text('Скопировать ссылку', style: TextStyle(color: AppTheme.textPrimary)),
+                title: const Text('Поделиться', style: TextStyle(color: AppTheme.textPrimary)),
                 onTap: () {
                   Navigator.pop(sheetCtx);
-                  final link = 'https://aux.ganj4craft.ru/album/${album.id}';
-                  Clipboard.setData(ClipboardData(text: link));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Ссылка на альбом скопирована')),
+                  ShareSheet.show(
+                    context,
+                    payload: SharePayload(
+                      type: ShareEntityType.album,
+                      id: '${album.id}',
+                      title: album.title,
+                      subtitle: album.artist,
+                      coverUrl: album.coverUrl,
+                      webUrl: 'https://aux.ganj4craft.ru/album/${album.id}',
+                      copyText: '${album.artist} — ${album.title}',
+                    ),
                   );
                 },
               ),
@@ -240,14 +247,20 @@ class TrackActionSheet extends StatefulWidget {
               ),
               ListTile(
                 leading: const Icon(Icons.share_rounded, color: AppTheme.accentLight),
-                title: const Text('Скопировать ссылку', style: TextStyle(color: AppTheme.textPrimary)),
+                title: const Text('Поделиться', style: TextStyle(color: AppTheme.textPrimary)),
                 onTap: () {
                   Navigator.pop(sheetCtx);
-                  final link =
-                      'https://aux.ganj4craft.ru/artist/${Uri.encodeComponent(artistName)}';
-                  Clipboard.setData(ClipboardData(text: link));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Ссылка на исполнителя скопирована')),
+                  ShareSheet.show(
+                    context,
+                    payload: SharePayload(
+                      type: ShareEntityType.artist,
+                      id: Uri.encodeComponent(artistName),
+                      title: artistName,
+                      subtitle: 'Исполнитель',
+                      webUrl:
+                          'https://aux.ganj4craft.ru/artist/${Uri.encodeComponent(artistName)}',
+                      copyText: artistName,
+                    ),
                   );
                 },
               ),
@@ -335,13 +348,20 @@ class TrackActionSheet extends StatefulWidget {
               ),
               ListTile(
                 leading: const Icon(Icons.share_rounded, color: AppTheme.accentLight),
-                title: const Text('Скопировать ссылку', style: TextStyle(color: AppTheme.textPrimary)),
+                title: const Text('Поделиться', style: TextStyle(color: AppTheme.textPrimary)),
                 onTap: () {
                   Navigator.pop(sheetCtx);
-                  final link = 'https://aux.ganj4craft.ru/playlist/${playlist.id}';
-                  Clipboard.setData(ClipboardData(text: link));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Ссылка на плейлист скопирована')),
+                  ShareSheet.show(
+                    context,
+                    payload: SharePayload(
+                      type: ShareEntityType.playlist,
+                      id: '${playlist.id}',
+                      title: playlist.name,
+                      subtitle: '${playlist.trackCount} треков',
+                      coverUrl: playlist.fullCoverUrl,
+                      webUrl: 'https://aux.ganj4craft.ru/playlist/${playlist.id}',
+                      copyText: playlist.name,
+                    ),
                   );
                 },
               ),
@@ -597,55 +617,17 @@ class _TrackActionSheetState extends State<TrackActionSheet> {
     }
   }
 
-  void _copyLink() {
-    Navigator.pop(context);
-    final link = 'https://aux.ganj4craft.ru/track/${_track.id}';
-    Clipboard.setData(ClipboardData(text: link));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Ссылка на трек скопирована в буфер обмена')),
-    );
-  }
-
-  void _copyCaption() {
-    Navigator.pop(context);
-    final text = '${_track.artist} — ${_track.title}';
-    Clipboard.setData(ClipboardData(text: text));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Название трека скопировано')),
-    );
-  }
-
   void _showShareMenu() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: AppTheme.bg1,
-      showDragHandle: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-      ),
-      builder: (sCtx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.link_rounded, color: AppTheme.accentLight),
-              title: const Text('Скопировать ссылку', style: TextStyle(color: AppTheme.textPrimary)),
-              onTap: () {
-                Navigator.pop(sCtx);
-                _copyLink();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.text_fields_rounded, color: AppTheme.accentLight),
-              title: const Text('Скопировать «Исполнитель — Название»',
-                  style: TextStyle(color: AppTheme.textPrimary)),
-              onTap: () {
-                Navigator.pop(sCtx);
-                _copyCaption();
-              },
-            ),
-          ],
-        ),
+    ShareSheet.show(
+      context,
+      payload: SharePayload(
+        type: ShareEntityType.track,
+        id: '${_track.id}',
+        title: _track.title,
+        subtitle: _track.artist,
+        coverUrl: _track.fullCoverUrl,
+        webUrl: 'https://aux.ganj4craft.ru/track/${_track.id}',
+        copyText: '${_track.artist} — ${_track.title}',
       ),
     );
   }

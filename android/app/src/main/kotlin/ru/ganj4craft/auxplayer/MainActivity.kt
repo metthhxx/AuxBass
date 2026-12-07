@@ -18,6 +18,7 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : AudioServiceActivity() {
     private val CHANNEL = "ru.ganj4craft.aux/display"
     private val DEEPLINK_CHANNEL = "ru.ganj4craft.aux/deeplink"
+    private val SHARE_CHANNEL = "ru.ganj4craft.aux/share"
     private val NOTIFICATION_CHANNEL_ID = "ru.ganj4craft.aux.channel.audio"
 
     // Ссылка, с которой запустили приложение (забирается из Dart один раз).
@@ -212,6 +213,29 @@ class MainActivity : AudioServiceActivity() {
                     }
                 }
                 else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SHARE_CHANNEL).setMethodCallHandler { call, result ->
+            if (call.method == "shareText") {
+                val text = call.argument<String>("text")
+                val subject = call.argument<String>("subject")
+                if (text.isNullOrEmpty()) {
+                    result.error("INVALID_TEXT", "Share text is empty", null)
+                    return@setMethodCallHandler
+                }
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, text)
+                    if (!subject.isNullOrEmpty()) {
+                        putExtra(Intent.EXTRA_SUBJECT, subject)
+                    }
+                }
+                val chooser = Intent.createChooser(sendIntent, subject ?: "Поделиться")
+                startActivity(chooser)
+                result.success(true)
+            } else {
+                result.notImplemented()
             }
         }
     }

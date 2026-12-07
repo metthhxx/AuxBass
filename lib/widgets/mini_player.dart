@@ -6,59 +6,100 @@ import '../models/track.dart';
 import '../screens/now_playing_screen.dart';
 import '../services/audio_player_handler.dart';
 import '../theme/app_theme.dart';
+import 'now_playing_route.dart';
 
-class MiniPlayer extends StatelessWidget {
+class MiniPlayer extends StatefulWidget {
   final AudioPlayerHandler audioHandler;
 
   const MiniPlayer({super.key, required this.audioHandler});
 
   @override
+  State<MiniPlayer> createState() => _MiniPlayerState();
+}
+
+class _MiniPlayerState extends State<MiniPlayer> {
+  NowPlayingPageRoute<void>? _dragRoute;
+  double _cumulativeDy = 0.0;
+
+  void _openPlayer() {
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    Navigator.of(context).push(
+      NowPlayingPageRoute<void>(
+        builder: (_) => NowPlayingScreen(audioHandler: widget.audioHandler),
+      ),
+    );
+  }
+
+  void _onVerticalDragStart(DragStartDetails details) {
+    _dragRoute = null;
+    _cumulativeDy = 0.0;
+  }
+
+  void _onVerticalDragUpdate(DragUpdateDetails details) {
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    if (screenHeight <= 0) return;
+
+    _cumulativeDy += details.delta.dy;
+    if (_dragRoute == null) {
+      if (_cumulativeDy < -4.0 && (ModalRoute.of(context)?.isCurrent ?? true)) {
+        FocusManager.instance.primaryFocus?.unfocus();
+        HapticFeedback.lightImpact();
+        final route = NowPlayingPageRoute<void>(
+          builder: (_) => NowPlayingScreen(audioHandler: widget.audioHandler),
+          startAtZero: true,
+        );
+        route.updateDrag(_cumulativeDy, screenHeight);
+        _dragRoute = route;
+        Navigator.of(context).push(route);
+      }
+    } else {
+      _dragRoute!.updateDrag(details.delta.dy, screenHeight);
+    }
+  }
+
+  void _onVerticalDragEnd(DragEndDetails details) {
+    final route = _dragRoute;
+    _dragRoute = null;
+    _cumulativeDy = 0.0;
+    route?.endOpenDrag(details.primaryVelocity ?? 0.0);
+  }
+
+  void _onVerticalDragCancel() {
+    final route = _dragRoute;
+    _dragRoute = null;
+    _cumulativeDy = 0.0;
+    route?.endOpenDrag(0.0);
+  }
+
+  @override
   Widget build(BuildContext context) {
     return RepaintBoundary(
       child: ValueListenableBuilder<Track?>(
-        valueListenable: audioHandler.currentTrackNotifier,
+        valueListenable: widget.audioHandler.currentTrackNotifier,
         builder: (context, track, _) {
           if (track == null) return const SizedBox.shrink();
 
           return Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10.0, vertical: 6.0),
             child: GestureDetector(
-            // Свайпы на мини-плеере: свайп влево — следующий трек, свайп вправо — предыдущий
             onHorizontalDragEnd: (details) {
               final v = details.primaryVelocity;
               if (v != null) {
                 if (v < -200) {
-                  audioHandler.skipToNext();
+                  HapticFeedback.selectionClick();
+                  widget.audioHandler.skipToNext();
                 } else if (v > 200) {
-                  audioHandler.skipToPrevious();
+                  HapticFeedback.selectionClick();
+                  widget.audioHandler.skipToPrevious();
                 }
               }
             },
-            onTap: () {
-              Navigator.of(context).push(
-                PageRouteBuilder(
-                  transitionDuration: const Duration(milliseconds: 350),
-                  reverseTransitionDuration: const Duration(milliseconds: 280),
-                  pageBuilder: (context, anim, _) => NowPlayingScreen(audioHandler: audioHandler),
-                  transitionsBuilder: (context, anim, _, child) {
-                    final curvedAnim = CurvedAnimation(
-                      parent: anim,
-                      curve: Curves.easeOutCubic,
-                      reverseCurve: Curves.easeInCubic,
-                    );
-                    // Анимация плавного расширения прямо из окошка мини-плеера
-                    return FadeTransition(
-                      opacity: curvedAnim,
-                      child: ScaleTransition(
-                        scale: Tween<double>(begin: 0.22, end: 1.0).animate(curvedAnim),
-                        alignment: const Alignment(0, 0.88),
-                        child: child,
-                      ),
-                    );
-                  },
-                ),
-              );
-            },
+            onVerticalDragStart: _onVerticalDragStart,
+            onVerticalDragUpdate: _onVerticalDragUpdate,
+            onVerticalDragEnd: _onVerticalDragEnd,
+            onVerticalDragCancel: _onVerticalDragCancel,
+            onTap: _openPlayer,
             child: Container(
               height: 64,
               decoration: BoxDecoration(
@@ -83,10 +124,10 @@ class MiniPlayer extends StatelessWidget {
                       left: 0,
                       right: 0,
                       child: StreamBuilder<Duration>(
-                        stream: audioHandler.player.positionStream,
+                        stream: widget.audioHandler.player.positionStream,
                         builder: (context, snapshot) {
                           final pos = snapshot.data ?? Duration.zero;
-                          final total = audioHandler.player.duration ?? Duration(seconds: track.duration);
+                          final total = widget.audioHandler.player.duration ?? Duration(seconds: track.duration);
                           final ratio = total.inMilliseconds > 0
                               ? (pos.inMilliseconds / total.inMilliseconds).clamp(0.0, 1.0)
                               : 0.0;
@@ -168,7 +209,7 @@ class MiniPlayer extends StatelessWidget {
 
                           // Кнопка Play/Pause
                           StreamBuilder<PlayerState>(
-                            stream: audioHandler.player.playerStateStream,
+                            stream: widget.audioHandler.player.playerStateStream,
                             builder: (context, snapshot) {
                               final isPlaying = snapshot.data?.playing ?? false;
                               return IconButton(
@@ -182,9 +223,9 @@ class MiniPlayer extends StatelessWidget {
                                 onPressed: () {
                                   HapticFeedback.selectionClick();
                                   if (isPlaying) {
-                                    audioHandler.pause();
+                                    widget.audioHandler.pause();
                                   } else {
-                                    audioHandler.play();
+                                    widget.audioHandler.play();
                                   }
                                 },
                               );
@@ -201,7 +242,7 @@ class MiniPlayer extends StatelessWidget {
                             tooltip: 'Следующий трек',
                             onPressed: () {
                               HapticFeedback.selectionClick();
-                              audioHandler.skipToNext();
+                              widget.audioHandler.skipToNext();
                             },
                           ),
                         ],

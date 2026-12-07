@@ -10,6 +10,7 @@ import '../services/audio_player_handler.dart';
 import '../services/cover_palette_service.dart';
 import '../services/player_settings_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/now_playing_route.dart';
 import '../widgets/track_action_sheet.dart';
 
 class NowPlayingScreen extends StatefulWidget {
@@ -44,6 +45,33 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     final minutes = duration.inMinutes;
     final seconds = duration.inSeconds % 60;
     return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+  }
+
+  void _handleVerticalDragStart(DragStartDetails details) {
+    NowPlayingPageRoute.maybeOf(context)?.startDrag();
+  }
+
+  void _handleVerticalDragUpdate(DragUpdateDetails details) {
+    final route = NowPlayingPageRoute.maybeOf(context);
+    if (route != null) {
+      route.updateDrag(details.delta.dy, MediaQuery.sizeOf(context).height);
+    }
+  }
+
+  void _handleVerticalDragEnd(DragEndDetails details) {
+    final route = NowPlayingPageRoute.maybeOf(context);
+    if (route != null) {
+      route.endCloseDrag(details.primaryVelocity ?? 0.0);
+    } else {
+      final v = details.primaryVelocity;
+      if (v != null && v > 150) {
+        Navigator.of(context).pop();
+      }
+    }
+  }
+
+  void _handleVerticalDragCancel() {
+    NowPlayingPageRoute.maybeOf(context)?.endCloseDrag(0.0);
   }
 
   @override
@@ -313,12 +341,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 }
               }
             },
-            onVerticalDragEnd: (details) {
-              final v = details.primaryVelocity;
-              if (v != null && v > 150) {
-                Navigator.of(context).pop();
-              }
-            },
+            onVerticalDragStart: _handleVerticalDragStart,
+            onVerticalDragUpdate: _handleVerticalDragUpdate,
+            onVerticalDragEnd: _handleVerticalDragEnd,
+            onVerticalDragCancel: _handleVerticalDragCancel,
             child: Container(
               decoration: BoxDecoration(
                 gradient: RadialGradient(
@@ -1297,7 +1323,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
   // ================= 2. СТАНДАРТНЫЙ ПЛЕЕР (MATERIAL YOU) =================
   Widget _buildNativePlayer(Track currentTrack) {
-    return Scaffold(
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onVerticalDragStart: _handleVerticalDragStart,
+      onVerticalDragUpdate: _handleVerticalDragUpdate,
+      onVerticalDragEnd: _handleVerticalDragEnd,
+      onVerticalDragCancel: _handleVerticalDragCancel,
+      child: Scaffold(
       backgroundColor: AppTheme.bg0,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
@@ -1356,12 +1388,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               }
             }
           },
-          onVerticalDragEnd: (details) {
-            final v = details.primaryVelocity;
-            if (v != null && v > 150) {
-              Navigator.of(context).pop();
-            }
-          },
           child: SafeArea(
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 28.0, vertical: 16.0),
@@ -1382,25 +1408,28 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                           ),
                         ],
                       ),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(24),
-                        child: currentTrack.fullCoverUrl != null
-                            ? CachedNetworkImage(
-                                imageUrl: currentTrack.fullCoverUrl!,
-                                fit: BoxFit.cover,
-                                placeholder: (_, __) => Container(
+                      child: Hero(
+                        tag: 'now_playing_cover',
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(24),
+                          child: currentTrack.fullCoverUrl != null
+                              ? CachedNetworkImage(
+                                  imageUrl: currentTrack.fullCoverUrl!,
+                                  fit: BoxFit.cover,
+                                  placeholder: (_, __) => Container(
+                                    color: AppTheme.bg3,
+                                    child: const Icon(Icons.music_note_rounded, size: 80, color: AppTheme.textMuted),
+                                  ),
+                                  errorWidget: (_, __, ___) => Container(
+                                    color: AppTheme.bg3,
+                                    child: const Icon(Icons.music_note_rounded, size: 80, color: AppTheme.textMuted),
+                                  ),
+                                )
+                              : Container(
                                   color: AppTheme.bg3,
                                   child: const Icon(Icons.music_note_rounded, size: 80, color: AppTheme.textMuted),
                                 ),
-                                errorWidget: (_, __, ___) => Container(
-                                  color: AppTheme.bg3,
-                                  child: const Icon(Icons.music_note_rounded, size: 80, color: AppTheme.textMuted),
-                                ),
-                              )
-                            : Container(
-                                color: AppTheme.bg3,
-                                child: const Icon(Icons.music_note_rounded, size: 80, color: AppTheme.textMuted),
-                              ),
+                        ),
                       ),
                     ),
                   ),
@@ -1641,8 +1670,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         ),
       ),
     ),
-  );
-}
+    ),
+    );
+  }
 }
 
 // --- Custom Painters для винила и CRT-экрана ---

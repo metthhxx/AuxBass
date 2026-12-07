@@ -1,7 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import '../models/track.dart';
-import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
 import '../theme/app_theme.dart';
 import 'scroll_aware_image.dart';
@@ -30,29 +28,6 @@ class TrackTile extends StatefulWidget {
 }
 
 class _TrackTileState extends State<TrackTile> {
-  final ApiService _apiService = ApiService();
-  bool _isLikeLoading = false;
-
-  Future<void> _toggleLike() async {
-    setState(() => _isLikeLoading = true);
-    try {
-      final newStatus = await _apiService.toggleLike(widget.track.id, widget.track.isLiked);
-      if (mounted) {
-        setState(() {
-          widget.track.isLiked = newStatus;
-        });
-        // F5: тактильный отклик на успешный лайк.
-        HapticFeedback.lightImpact();
-      }
-    } catch (_) {
-      // Ignore
-    } finally {
-      if (mounted) {
-        setState(() => _isLikeLoading = false);
-      }
-    }
-  }
-
   void _openActionMenu() {
     if (widget.audioHandler == null) return;
     TrackActionSheet.show(
@@ -83,7 +58,7 @@ class _TrackTileState extends State<TrackTile> {
         onLongPress: widget.audioHandler != null ? _openActionMenu : null,
         borderRadius: BorderRadius.circular(12),
         child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
         child: Row(
           children: [
             // Обложка трека
@@ -186,28 +161,16 @@ class _TrackTileState extends State<TrackTile> {
                 ),
               ),
 
-            // Лайк
-            IconButton(
-              icon: _isLikeLoading
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation(AppTheme.accent)),
-                    )
-                  : Icon(
-                      track.isLiked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-                      color: track.isLiked ? AppTheme.accent : AppTheme.textMuted,
-                      size: 20,
-                    ),
-              tooltip: track.isLiked ? 'Убрать из избранного' : 'Добавить в избранное',
-              onPressed: _isLikeLoading ? null : _toggleLike,
-            ),
-
             // Меню трека (3 точки)
             if (widget.audioHandler != null)
               IconButton(
                 visualDensity: VisualDensity.compact,
-                icon: const Icon(Icons.more_vert_rounded, color: AppTheme.textMuted, size: 20),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: const Icon(Icons.more_vert_rounded, color: AppTheme.textMuted, size: 19),
                 tooltip: 'Действия с треком',
                 onPressed: _openActionMenu,
               ),

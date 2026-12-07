@@ -23,6 +23,7 @@ class PagedVirtualController<T> extends ChangeNotifier {
   final int maxCachedPages;
   final int maxConcurrent;
   final int overscan;
+  final bool pinFirstPage;
 
   int _total = 0;
   bool _isInitialLoading = false;
@@ -45,6 +46,7 @@ class PagedVirtualController<T> extends ChangeNotifier {
     this.maxCachedPages = 12,
     this.maxConcurrent = 2,
     this.overscan = 10,
+    this.pinFirstPage = true,
   });
 
   int get total => _total;
@@ -118,7 +120,7 @@ class PagedVirtualController<T> extends ChangeNotifier {
 
     _cancelOutOfRangePending(_lastFirstVisible, _lastLastVisible);
 
-    final isFast = velocityPxPerMs > 0.8;
+    final isFast = velocityPxPerMs > 1.5;
     if (isFast && !isFastScrollingNotifier.value) {
       isFastScrollingNotifier.value = true;
     }
@@ -254,6 +256,7 @@ class PagedVirtualController<T> extends ChangeNotifier {
 
     final candidates = <_EvictionCandidate>[];
     for (final offset in _loadedPages) {
+      if (pinFirstPage && offset == 0) continue;
       final pageEnd = offset + pageSize;
       if (pageEnd <= minSafe || offset >= maxSafe) {
         final dist = ((offset + pageSize / 2.0) - center).abs();

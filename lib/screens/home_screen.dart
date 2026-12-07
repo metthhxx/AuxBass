@@ -26,6 +26,7 @@ import '../services/update_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/library_overview_dashboard.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/now_playing_route.dart';
 import '../widgets/offline_banner.dart';
 import '../widgets/scroll_aware_image.dart';
 import '../widgets/skeleton_widgets.dart';
@@ -354,7 +355,7 @@ class _HomeScreenState extends State<HomeScreen> {
           await widget.audioHandler.playSingleTrack(track);
           if (!mounted) return;
           Navigator.of(context).push(
-            MaterialPageRoute(
+            NowPlayingPageRoute<void>(
               builder: (_) => NowPlayingScreen(audioHandler: widget.audioHandler),
             ),
           );

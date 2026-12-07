@@ -83,6 +83,7 @@ void main() {
         pageSize: 10,
         maxCachedPages: 3,
         overscan: 1,
+        pinFirstPage: false,
         fetchPage: (offset, limit, _) async {
           return PagedSlice(
             items: List.generate(limit, (i) => offset + i),
