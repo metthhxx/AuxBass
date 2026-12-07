@@ -39,8 +39,16 @@ class _MiniPlayerState extends State<MiniPlayer> {
 
   @override
   void dispose() {
+    _removePointerRoute();
     widget.audioHandler.currentTrackNotifier.removeListener(_prewarmCoverPalette);
     super.dispose();
+  }
+
+  void _removePointerRoute() {
+    final pointer = _activePointer;
+    if (pointer != null) {
+      GestureBinding.instance.pointerRouter.removeRoute(pointer, _handleRoutedPointer);
+    }
   }
 
   void _prewarmCoverPalette() {
@@ -75,6 +83,18 @@ class _MiniPlayerState extends State<MiniPlayer> {
     _downTimeStamp = event.timeStamp;
     _velocityTracker = VelocityTracker.withKind(event.kind);
     _velocityTracker!.addPosition(event.timeStamp, event.position);
+    GestureBinding.instance.pointerRouter.addRoute(event.pointer, _handleRoutedPointer);
+  }
+
+  void _handleRoutedPointer(PointerEvent event) {
+    if (event.pointer != _activePointer) return;
+    if (event is PointerMoveEvent) {
+      _onPointerMove(event);
+    } else if (event is PointerUpEvent) {
+      _onPointerUp(event);
+    } else if (event is PointerCancelEvent) {
+      _onPointerCancel(event);
+    }
   }
 
   void _onPointerMove(PointerMoveEvent event) {
@@ -96,7 +116,6 @@ class _MiniPlayerState extends State<MiniPlayer> {
       if (_dragAccum.dy < -8.0 && _dragAccum.dy.abs() >= _dragAccum.dx.abs()) {
         if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
         _verticalLocked = true;
-        FocusManager.instance.primaryFocus?.unfocus();
         HapticFeedback.lightImpact();
 
         double initialProgress = 0.14;
@@ -135,11 +154,12 @@ class _MiniPlayerState extends State<MiniPlayer> {
 
   void _onPointerCancel(PointerCancelEvent event) {
     if (event.pointer != _activePointer) return;
-    final velocity = (_verticalLocked && _dragAccum.dy < -16.0) ? -120.0 : 0.0;
+    final velocity = _verticalLocked ? -120.0 : 0.0;
     _finishPointer(velocity);
   }
 
   void _finishPointer(double velocityY) {
+    _removePointerRoute();
     final route = _dragRoute;
     _activePointer = null;
     _dragRoute = null;
@@ -148,7 +168,10 @@ class _MiniPlayerState extends State<MiniPlayer> {
     _horizontalLocked = false;
     _velocityTracker = null;
     _downTimeStamp = null;
-    route?.endOpenDrag(velocityY);
+    if (route != null) {
+      FocusManager.instance.primaryFocus?.unfocus();
+      route.endOpenDrag(velocityY);
+    }
   }
 
   @override
@@ -164,9 +187,6 @@ class _MiniPlayerState extends State<MiniPlayer> {
             child: Listener(
               behavior: HitTestBehavior.translucent,
               onPointerDown: _onPointerDown,
-              onPointerMove: _onPointerMove,
-              onPointerUp: _onPointerUp,
-              onPointerCancel: _onPointerCancel,
               child: GestureDetector(
             onHorizontalDragEnd: (details) {
               if (_verticalLocked) return;
