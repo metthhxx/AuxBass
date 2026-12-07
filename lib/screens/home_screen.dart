@@ -66,6 +66,7 @@ class _HomeScreenState extends State<HomeScreen> {
   /// дерево (5 табов, списки, мини-плеер). Теперь от индекса зависят
   /// только заголовок AppBar и нижняя навигация.
   final ValueNotifier<int> _navIndexNotifier = ValueNotifier<int>(0);
+  DateTime? _lastBackPressedAt;
 
   // Данные
   List<Track> _allTracks = [];
@@ -532,6 +533,40 @@ class _HomeScreenState extends State<HomeScreen> {
       _artistsVirtual.onScrollEnd(0, 10);
     }
     NavStateService.saveLibraryFilter(idx);
+  }
+
+  void _handleSystemBack(bool isLibraryTab) {
+    if (isLibraryTab) {
+      if (_isLibrarySearchOpen) {
+        _lastBackPressedAt = null;
+        _closeLibrarySearch();
+        return;
+      }
+      if (_libraryFilterIndex != 0) {
+        _lastBackPressedAt = null;
+        _setLibraryFilter(0);
+        return;
+      }
+    }
+
+    final now = DateTime.now();
+    if (_lastBackPressedAt == null ||
+        now.difference(_lastBackPressedAt!) > const Duration(seconds: 2)) {
+      _lastBackPressedAt = now;
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Нажмите «Назад» ещё раз для выхода'),
+          duration: Duration(seconds: 2),
+          backgroundColor: AppTheme.bg2,
+        ),
+      );
+      return;
+    }
+
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    SystemNavigator.pop();
   }
 
   void _closeLibrarySearch() {
@@ -1682,13 +1717,10 @@ class _HomeScreenState extends State<HomeScreen> {
             isLibraryTab && (_libraryFilterIndex != 0 || _isLibrarySearchOpen);
 
         return PopScope(
-          canPop: !showLibraryBack,
+          canPop: false,
           onPopInvokedWithResult: (didPop, _) {
-            if (didPop || !isLibraryTab) return;
-            if (_isLibrarySearchOpen) {
-              _closeLibrarySearch();
-            } else if (_libraryFilterIndex != 0) {
-              _setLibraryFilter(0);
+            if (!didPop) {
+              _handleSystemBack(isLibraryTab);
             }
           },
           child: Scaffold(

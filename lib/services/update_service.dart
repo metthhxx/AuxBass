@@ -57,7 +57,7 @@ class UpdateService {
   /// Версия приложения. Заполняется из pubspec через package_info_plus
   /// в [init] — чтобы не было дрейфа с `pubspec.yaml`.
   /// Значение по умолчанию — фолбэк, если плагин недоступен.
-  static String currentVersion = '1.0.11';
+  static String currentVersion = '1.0.12';
 
   static String githubOwner = 'metthhxx';
   static String githubRepo = 'AuxBass';
