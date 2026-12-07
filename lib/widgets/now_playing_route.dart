@@ -3,14 +3,16 @@ import 'package:flutter/material.dart';
 class NowPlayingPageRoute<T> extends PageRoute<T> {
   final WidgetBuilder builder;
   final bool startAtZero;
+  final double initialProgress;
 
-  double _pendingDragValue = 0.001;
+  double _pendingDragValue;
   bool _isDragging = false;
 
   NowPlayingPageRoute({
     required this.builder,
     this.startAtZero = false,
-  });
+    this.initialProgress = 0.001,
+  }) : _pendingDragValue = initialProgress.clamp(0.001, 0.9);
 
   static NowPlayingPageRoute<dynamic>? maybeOf(BuildContext context) {
     final route = ModalRoute.of(context);
@@ -92,7 +94,8 @@ class NowPlayingPageRoute<T> extends PageRoute<T> {
     final c = controller;
     if (c == null) return;
 
-    final shouldOpen = velocity < -300 || (velocity <= 200 && c.value > 0.25);
+    final openThreshold = (initialProgress + 0.10).clamp(0.16, 0.45);
+    final shouldOpen = velocity < -150 || (velocity <= 200 && c.value > openThreshold);
     if (shouldOpen) {
       final remaining = (1.0 - c.value).clamp(0.0, 1.0);
       final ms = (transitionDuration.inMilliseconds * remaining).round().clamp(140, 320);

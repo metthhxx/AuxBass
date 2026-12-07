@@ -63,14 +63,23 @@ class _MiniPlayerState extends State<MiniPlayer> {
         _horizontalLocked = true;
         return;
       }
-      if (_dragAccum.dy < -kTouchSlop && _dragAccum.dy.abs() >= _dragAccum.dx.abs()) {
+      if (_dragAccum.dy < -8.0 && _dragAccum.dy.abs() >= _dragAccum.dx.abs()) {
         if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
         _verticalLocked = true;
         FocusManager.instance.primaryFocus?.unfocus();
         HapticFeedback.lightImpact();
+
+        double initialProgress = 0.14;
+        final box = context.findRenderObject() as RenderBox?;
+        if (box != null && box.hasSize) {
+          final topY = box.localToGlobal(Offset.zero).dy;
+          initialProgress = ((screenHeight - topY) / screenHeight).clamp(0.05, 0.5);
+        }
+
         final route = NowPlayingPageRoute<void>(
           builder: (_) => NowPlayingScreen(audioHandler: widget.audioHandler),
           startAtZero: true,
+          initialProgress: initialProgress,
         );
         route.updateDrag(_dragAccum.dy, screenHeight);
         _dragRoute = route;
