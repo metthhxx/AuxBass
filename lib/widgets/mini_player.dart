@@ -27,6 +27,7 @@ class _MiniPlayerState extends State<MiniPlayer> {
   bool _verticalLocked = false;
   bool _horizontalLocked = false;
   VelocityTracker? _velocityTracker;
+  Duration? _downTimeStamp;
   String? _prewarmedCoverUrl;
 
   @override
@@ -71,6 +72,7 @@ class _MiniPlayerState extends State<MiniPlayer> {
     _verticalLocked = false;
     _horizontalLocked = false;
     _dragRoute = null;
+    _downTimeStamp = event.timeStamp;
     _velocityTracker = VelocityTracker.withKind(event.kind);
     _velocityTracker!.addPosition(event.timeStamp, event.position);
   }
@@ -120,13 +122,21 @@ class _MiniPlayerState extends State<MiniPlayer> {
 
   void _onPointerUp(PointerUpEvent event) {
     if (event.pointer != _activePointer) return;
-    final velocity = _velocityTracker?.getVelocity().pixelsPerSecond.dy ?? 0.0;
+    _velocityTracker?.addPosition(event.timeStamp, event.position);
+    double velocity = _velocityTracker?.getVelocity().pixelsPerSecond.dy ?? 0.0;
+    if (velocity == 0.0 && _downTimeStamp != null && _dragAccum.dy < 0) {
+      final elapsedSec = (event.timeStamp - _downTimeStamp!).inMicroseconds / 1e6;
+      if (elapsedSec > 0.001) {
+        velocity = _dragAccum.dy / elapsedSec;
+      }
+    }
     _finishPointer(velocity);
   }
 
   void _onPointerCancel(PointerCancelEvent event) {
     if (event.pointer != _activePointer) return;
-    _finishPointer(0.0);
+    final velocity = (_verticalLocked && _dragAccum.dy < -16.0) ? -120.0 : 0.0;
+    _finishPointer(velocity);
   }
 
   void _finishPointer(double velocityY) {
@@ -137,6 +147,7 @@ class _MiniPlayerState extends State<MiniPlayer> {
     _verticalLocked = false;
     _horizontalLocked = false;
     _velocityTracker = null;
+    _downTimeStamp = null;
     route?.endOpenDrag(velocityY);
   }
 

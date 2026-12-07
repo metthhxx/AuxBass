@@ -94,8 +94,8 @@ class NowPlayingPageRoute<T> extends PageRoute<T> {
     final c = controller;
     if (c == null) return;
 
-    final openThreshold = (initialProgress + 0.04).clamp(0.10, 0.45);
-    final shouldOpen = velocity < -50 || (velocity <= 180 && c.value > openThreshold);
+    final openThreshold = (initialProgress + 0.015).clamp(0.08, 0.45);
+    final shouldOpen = velocity < -30 || (velocity <= 180 && c.value > openThreshold);
     if (shouldOpen) {
       final remaining = (1.0 - c.value).clamp(0.0, 1.0);
       final ms = (transitionDuration.inMilliseconds * remaining).round().clamp(140, 320);
