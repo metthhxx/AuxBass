@@ -1,4 +1,5 @@
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
@@ -19,7 +20,11 @@ class MiniPlayer extends StatefulWidget {
 
 class _MiniPlayerState extends State<MiniPlayer> {
   NowPlayingPageRoute<void>? _dragRoute;
-  double _cumulativeDy = 0.0;
+  int? _activePointer;
+  Offset _dragAccum = Offset.zero;
+  bool _verticalLocked = false;
+  bool _horizontalLocked = false;
+  VelocityTracker? _velocityTracker;
 
   void _openPlayer() {
     if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
@@ -31,45 +36,71 @@ class _MiniPlayerState extends State<MiniPlayer> {
     );
   }
 
-  void _onVerticalDragStart(DragStartDetails details) {
+  void _onPointerDown(PointerDownEvent event) {
+    if (_activePointer != null) return;
+    _activePointer = event.pointer;
+    _dragAccum = Offset.zero;
+    _verticalLocked = false;
+    _horizontalLocked = false;
     _dragRoute = null;
-    _cumulativeDy = 0.0;
+    _velocityTracker = VelocityTracker.withKind(event.kind);
+    _velocityTracker!.addPosition(event.timeStamp, event.position);
   }
 
-  void _onVerticalDragUpdate(DragUpdateDetails details) {
+  void _onPointerMove(PointerMoveEvent event) {
+    if (event.pointer != _activePointer) return;
+    _velocityTracker?.addPosition(event.timeStamp, event.position);
+
+    if (_horizontalLocked) return;
+
     final screenHeight = MediaQuery.sizeOf(context).height;
     if (screenHeight <= 0) return;
 
-    _cumulativeDy += details.delta.dy;
-    if (_dragRoute == null) {
-      if (_cumulativeDy < -4.0 && (ModalRoute.of(context)?.isCurrent ?? true)) {
+    _dragAccum += event.delta;
+
+    if (!_verticalLocked) {
+      if (_dragAccum.dx.abs() > kTouchSlop && _dragAccum.dx.abs() > _dragAccum.dy.abs()) {
+        _horizontalLocked = true;
+        return;
+      }
+      if (_dragAccum.dy < -kTouchSlop && _dragAccum.dy.abs() >= _dragAccum.dx.abs()) {
+        if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
+        _verticalLocked = true;
         FocusManager.instance.primaryFocus?.unfocus();
         HapticFeedback.lightImpact();
         final route = NowPlayingPageRoute<void>(
           builder: (_) => NowPlayingScreen(audioHandler: widget.audioHandler),
           startAtZero: true,
         );
-        route.updateDrag(_cumulativeDy, screenHeight);
+        route.updateDrag(_dragAccum.dy, screenHeight);
         _dragRoute = route;
         Navigator.of(context).push(route);
       }
     } else {
-      _dragRoute!.updateDrag(details.delta.dy, screenHeight);
+      _dragRoute?.updateDrag(event.delta.dy, screenHeight);
     }
   }
 
-  void _onVerticalDragEnd(DragEndDetails details) {
-    final route = _dragRoute;
-    _dragRoute = null;
-    _cumulativeDy = 0.0;
-    route?.endOpenDrag(details.primaryVelocity ?? 0.0);
+  void _onPointerUp(PointerUpEvent event) {
+    if (event.pointer != _activePointer) return;
+    final velocity = _velocityTracker?.getVelocity().pixelsPerSecond.dy ?? 0.0;
+    _finishPointer(velocity);
   }
 
-  void _onVerticalDragCancel() {
+  void _onPointerCancel(PointerCancelEvent event) {
+    if (event.pointer != _activePointer) return;
+    _finishPointer(0.0);
+  }
+
+  void _finishPointer(double velocityY) {
     final route = _dragRoute;
+    _activePointer = null;
     _dragRoute = null;
-    _cumulativeDy = 0.0;
-    route?.endOpenDrag(0.0);
+    _dragAccum = Offset.zero;
+    _verticalLocked = false;
+    _horizontalLocked = false;
+    _velocityTracker = null;
+    route?.endOpenDrag(velocityY);
   }
 
   @override
@@ -82,8 +113,15 @@ class _MiniPlayerState extends State<MiniPlayer> {
 
           return Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10.0, vertical: 6.0),
-            child: GestureDetector(
+            child: Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: _onPointerDown,
+              onPointerMove: _onPointerMove,
+              onPointerUp: _onPointerUp,
+              onPointerCancel: _onPointerCancel,
+              child: GestureDetector(
             onHorizontalDragEnd: (details) {
+              if (_verticalLocked) return;
               final v = details.primaryVelocity;
               if (v != null) {
                 if (v < -200) {
@@ -95,10 +133,6 @@ class _MiniPlayerState extends State<MiniPlayer> {
                 }
               }
             },
-            onVerticalDragStart: _onVerticalDragStart,
-            onVerticalDragUpdate: _onVerticalDragUpdate,
-            onVerticalDragEnd: _onVerticalDragEnd,
-            onVerticalDragCancel: _onVerticalDragCancel,
             onTap: _openPlayer,
             child: Container(
               height: 64,
@@ -252,6 +286,7 @@ class _MiniPlayerState extends State<MiniPlayer> {
                 ),
               ),
             ),
+          ),
           ),
         );
       },

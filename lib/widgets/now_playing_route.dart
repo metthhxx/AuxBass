@@ -168,3 +168,4 @@ class NowPlayingPageRoute<T> extends PageRoute<T> {
     );
   }
 }
+
