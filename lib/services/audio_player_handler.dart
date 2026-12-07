@@ -27,6 +27,9 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
   int _preloadEvaluatedForTrackId = -1;
   /// Исходный порядок очереди до включения shuffle — для восстановления (A4).
   List<Track>? _originalQueue;
+  List<int> _lazyIds = [];
+  int _lazyIndex = -1;
+  final Map<int, Track> _lazyTrackCache = {};
   final Random _random = Random();
   /// Счётчик подряд идущих сбоев загрузки/воспроизведения.
   /// Нужен, чтобы не уйти в бесконечный цикл переключения битых треков.
@@ -41,6 +44,7 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
   List<Track> get queueList => _queue;
   int get currentIndex => _currentIndex;
   bool get isShuffle => _isShuffle;
+  bool get isLazyShuffle => _lazyIds.isNotEmpty;
   LoopMode get loopMode => _loopMode;
 
   AudioPlayerHandler() {
@@ -255,6 +259,7 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
   Future<void> playTrackList(List<Track> tracks, int startIndex) async {
     if (tracks.isEmpty || startIndex < 0 || startIndex >= tracks.length) return;
 
+    _clearLazyShuffle();
     _queue = List.from(tracks);
     _currentIndex = startIndex;
     _consecutiveFailures = 0;
@@ -264,6 +269,57 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
     _persistSession(position: Duration.zero);
 
     await _loadAndPlayCurrentTrack();
+  }
+
+  /// Запуск ленивого Shuffle по полному списку ID без выкачивания всей библиотеки
+  Future<void> playLazyShuffle(List<int> trackIds, {Track? startingTrack}) async {
+    if (trackIds.isEmpty) return;
+
+    final ids = List<int>.from(trackIds);
+    if (startingTrack != null) {
+      ids.remove(startingTrack.id);
+      ids.insert(0, startingTrack.id);
+      _lazyTrackCache[startingTrack.id] = startingTrack;
+    }
+
+    _lazyIds = ids;
+    _lazyIndex = 0;
+    _isShuffle = true;
+    _originalQueue = null;
+    _consecutiveFailures = 0;
+    _preloadEvaluatedForTrackId = -1;
+
+    final firstTrack = startingTrack ?? await _resolveLazyTrack(ids[0]);
+    if (firstTrack == null) {
+      _clearLazyShuffle();
+      return;
+    }
+
+    _queue = [firstTrack];
+    _currentIndex = 0;
+    queueNotifier.value = List.unmodifiable(_queue);
+    _persistSession(position: Duration.zero);
+
+    await _loadAndPlayCurrentTrack();
+  }
+
+  void _clearLazyShuffle() {
+    _lazyIds = [];
+    _lazyIndex = -1;
+    _lazyTrackCache.clear();
+  }
+
+  Future<Track?> _resolveLazyTrack(int trackId) async {
+    final cached = _lazyTrackCache[trackId];
+    if (cached != null) return cached;
+    try {
+      final track = await _apiService.getTrack(trackId);
+      _lazyTrackCache[trackId] = track;
+      return track;
+    } catch (e) {
+      debugPrint('[AudioPlayerHandler] Не удалось загрузить трек $trackId: $e');
+      return null;
+    }
   }
 
   /// Поставить трек играть следующим
@@ -372,7 +428,8 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
 
       // Защита от бесконечного цикла: если подряд упало столько же треков,
       // сколько в очереди — считаем, что сеть/сервер недоступны, и останавливаемся.
-      if (_consecutiveFailures >= _queue.length) {
+      final totalAvailable = isLazyShuffle ? _lazyIds.length : _queue.length;
+      if (_consecutiveFailures >= totalAvailable) {
         debugPrint('[AudioPlayerHandler] Все треки очереди недоступны — останавливаем воспроизведение');
         _consecutiveFailures = 0;
         await stop();
@@ -380,8 +437,9 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
       }
 
       // Пробуем следующий трек, чтобы один битый файл не блокировал всю очередь
-      final hasNext = _currentIndex + 1 < _queue.length ||
-          (_loopMode == LoopMode.all && _queue.length > 1);
+      final hasNext = isLazyShuffle
+          ? (_lazyIndex + 1 < _lazyIds.length || (_loopMode == LoopMode.all && _lazyIds.length > 1))
+          : (_currentIndex + 1 < _queue.length || (_loopMode == LoopMode.all && _queue.length > 1));
       if (hasNext) {
         await skipToNext();
       } else {
@@ -430,6 +488,30 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
     // A12: оцениваем прелоад один раз на трек, а не на каждом тике позиции.
     if (_preloadEvaluatedForTrackId == current.id) return;
 
+    if (isLazyShuffle) {
+      if (_loopMode == LoopMode.one) return;
+      final nextLazyIdx = _nextLazyIndex();
+      if (nextLazyIdx == null) return;
+      _preloadEvaluatedForTrackId = current.id;
+      final nextId = _lazyIds[nextLazyIdx];
+      _resolveLazyTrack(nextId).then((nextTrack) {
+        if (nextTrack == null) return;
+        if (!_queue.any((t) => t.id == nextTrack.id)) {
+          _queue.add(nextTrack);
+          queueNotifier.value = List.unmodifiable(_queue);
+        }
+        if (nextTrack.id == _lastPreloadedTrackId) return;
+        if (_cacheService.isCached(nextTrack.id, version: nextTrack.telegramFileId)) return;
+        _lastPreloadedTrackId = nextTrack.id;
+        _cacheService.preloadTrack(
+          nextTrack.id,
+          () => _apiService.getStreamUrl(nextTrack.id),
+          version: nextTrack.telegramFileId,
+        );
+      });
+      return;
+    }
+
     final nextTrack = _getNextTrack();
     if (nextTrack == null || nextTrack.id == _lastPreloadedTrackId) return;
     if (_cacheService.isCached(nextTrack.id, version: nextTrack.telegramFileId)) return;
@@ -441,6 +523,13 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
       () => _apiService.getStreamUrl(nextTrack.id),
       version: nextTrack.telegramFileId,
     );
+  }
+
+  int? _nextLazyIndex() {
+    if (_lazyIds.isEmpty) return null;
+    if (_lazyIndex + 1 < _lazyIds.length) return _lazyIndex + 1;
+    if (_loopMode == LoopMode.all) return 0;
+    return null;
   }
 
   @override
@@ -478,6 +567,39 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
 
   @override
   Future<void> skipToNext() async {
+    if (isLazyShuffle) {
+      final nextLazyIdx = _nextLazyIndex();
+      if (nextLazyIdx == null) {
+        await _player.pause();
+        await _player.seek(Duration.zero);
+        _broadcastState();
+        return;
+      }
+      _lazyIndex = nextLazyIdx;
+      final track = await _resolveLazyTrack(_lazyIds[_lazyIndex]);
+      if (track == null) {
+        _consecutiveFailures++;
+        if (_consecutiveFailures < _lazyIds.length) {
+          await skipToNext();
+        } else {
+          _consecutiveFailures = 0;
+          await stop();
+        }
+        return;
+      }
+      final existingIdx = _queue.indexWhere((t) => t.id == track.id);
+      if (existingIdx != -1) {
+        _currentIndex = existingIdx;
+      } else {
+        _queue.add(track);
+        _currentIndex = _queue.length - 1;
+        queueNotifier.value = List.unmodifiable(_queue);
+      }
+      _preloadEvaluatedForTrackId = -1;
+      await _loadAndPlayCurrentTrack();
+      return;
+    }
+
     if (_queue.isEmpty) return;
 
     final next = _nextIndex();
@@ -495,6 +617,35 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
 
   @override
   Future<void> skipToPrevious() async {
+    if (isLazyShuffle) {
+      if (_player.position.inSeconds > 3) {
+        await seek(Duration.zero);
+        return;
+      }
+      int prevLazyIdx = _lazyIndex - 1;
+      if (prevLazyIdx < 0) {
+        if (_loopMode == LoopMode.all && _lazyIds.isNotEmpty) {
+          prevLazyIdx = _lazyIds.length - 1;
+        } else {
+          return;
+        }
+      }
+      _lazyIndex = prevLazyIdx;
+      final track = await _resolveLazyTrack(_lazyIds[_lazyIndex]);
+      if (track == null) return;
+      final existingIdx = _queue.indexWhere((t) => t.id == track.id);
+      if (existingIdx != -1) {
+        _currentIndex = existingIdx;
+      } else {
+        _queue.insert(0, track);
+        _currentIndex = 0;
+        queueNotifier.value = List.unmodifiable(_queue);
+      }
+      _preloadEvaluatedForTrackId = -1;
+      await _loadAndPlayCurrentTrack();
+      return;
+    }
+
     if (_queue.isEmpty) return;
 
     // Если играем больше 3 секунд, то перемотка в начало

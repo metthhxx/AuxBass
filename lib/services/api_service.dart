@@ -5,6 +5,7 @@ import '../models/feed_drop.dart';
 import '../models/global_user.dart';
 import '../models/json_utils.dart';
 import '../models/music_tag.dart';
+import '../models/paged_albums.dart';
 import '../models/paged_artists.dart';
 import '../models/paged_tracks.dart';
 import '../models/playlist.dart';
@@ -47,12 +48,21 @@ class ApiService {
     );
   }
 
-  /// Получение одной страницы библиотеки (макс 100 треков)
-  Future<PagedTracks> getLibraryTracksPage({int page = 1, int perPage = 100}) async {
+  /// Получение одной страницы библиотеки (макс 100 треков) с опциональным поиском
+  Future<PagedTracks> getLibraryTracksPage({
+    int page = 1,
+    int perPage = 100,
+    String? search,
+  }) async {
     try {
+      final params = <String, dynamic>{'page': page, 'per_page': perPage};
+      final trimmed = search?.trim();
+      if (trimmed != null && trimmed.isNotEmpty) {
+        params['search'] = trimmed;
+      }
       final response = await _dio.get(
         '/tracks',
-        queryParameters: {'page': page, 'per_page': perPage},
+        queryParameters: params,
       );
       final items = _parseTracks(response.data);
       final total = (response.data is Map && response.data['total'] != null)
@@ -67,6 +77,71 @@ class ApiService {
     } catch (e) {
       throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить библиотеку.');
     }
+  }
+
+  /// Получение всех ID треков библиотеки для полного Shuffle или поиска
+  Future<List<int>> getLibraryTrackIds({
+    String? search,
+    bool likedOnly = false,
+    String sortBy = 'random',
+  }) async {
+    try {
+      final params = <String, dynamic>{
+        'sort_by': sortBy,
+        'liked_only': likedOnly,
+      };
+      final trimmed = search?.trim();
+      if (trimmed != null && trimmed.isNotEmpty) {
+        params['search'] = trimmed;
+      }
+      final response = await _dio.get('/tracks/ids', queryParameters: params);
+      return _parseIds(response.data);
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось получить список треков.');
+    }
+  }
+
+  /// Получение всех ID треков исполнителя для полного Shuffle
+  Future<List<int>> getArtistTrackIds(
+    String artistName, {
+    bool shuffle = true,
+  }) async {
+    try {
+      final encoded = Uri.encodeComponent(artistName);
+      final response = await _dio.get(
+        '/artists/$encoded/ids',
+        queryParameters: {'shuffle': shuffle},
+      );
+      return _parseIds(response.data);
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось получить треки исполнителя.');
+    }
+  }
+
+  /// Получение всех ID треков библиотеки пользователя для полного Shuffle
+  Future<List<int>> getUserLibraryTrackIds(
+    int userId, {
+    String sortBy = 'random',
+  }) async {
+    try {
+      final response = await _dio.get(
+        '/social/user/$userId/ids',
+        queryParameters: {'sort_by': sortBy},
+      );
+      return _parseIds(response.data);
+    } catch (e) {
+      throw ApiException.from(e, fallbackMessage: 'Не удалось получить треки пользователя.');
+    }
+  }
+
+  List<int> _parseIds(dynamic data) {
+    final raw = (data is Map && data['ids'] is List)
+        ? data['ids'] as List
+        : (data is List ? data : const []);
+    return raw
+        .map((e) => e is num ? e.toInt() : int.tryParse(e.toString()))
+        .whereType<int>()
+        .toList();
   }
 
   /// Получение одной страницы любимых (лайкнутых) треков (макс 100).
@@ -735,19 +810,38 @@ class ApiService {
     }
   }
 
-  /// Медиатека треков конкретного пользователя
-  Future<List<Track>> getUserLibrary(int userId, {int page = 1, int perPage = 100}) async {
+  /// Страница медиатеки конкретного пользователя с метаданными пагинации
+  Future<PagedTracks> getUserLibraryPage(int userId, {int page = 1, int perPage = 100}) async {
     try {
       final response = await _dio.get(
         '/social/user/$userId/library',
         queryParameters: {'page': page, 'per_page': perPage},
       );
-      return _parseTracks(response.data);
+      final items = _parseTracks(response.data);
+      final total = (response.data is Map && response.data['total'] != null)
+          ? (response.data['total'] as num).toInt()
+          : items.length;
+      return PagedTracks(
+        total: total,
+        page: page,
+        perPage: perPage,
+        items: items,
+      );
     } catch (_) {
-      // Эндпоинт медиатеки мог быть недоступен — пробуем альтернативный.
-      // Если и он упадёт, ApiException уйдёт наверх.
-      return getUserTracks(userId, limit: perPage);
+      final items = await getUserTracks(userId, limit: perPage);
+      return PagedTracks(
+        total: items.length,
+        page: page,
+        perPage: perPage,
+        items: items,
+      );
     }
+  }
+
+  /// Медиатека треков конкретного пользователя
+  Future<List<Track>> getUserLibrary(int userId, {int page = 1, int perPage = 100}) async {
+    final paged = await getUserLibraryPage(userId, page: page, perPage: perPage);
+    return paged.items;
   }
 
   /// Альбомы конкретного пользователя
@@ -793,24 +887,53 @@ class ApiService {
 
   Future<List<Album>> _fetchAlbums(String scope) async {
     try {
-      final response = await _dio.get('/albums', queryParameters: {'scope': scope});
+      final paged = await getAlbumsPage(scope: scope, limit: 100, offset: 0);
+      if (paged.items.isEmpty && scope == 'library') {
+        final fallback = await getAlbumsPage(scope: 'global', limit: 100, offset: 0);
+        return fallback.items;
+      }
+      return paged.items;
+    } catch (e) {
+      if (scope == 'library') {
+        try {
+          final fallback = await getAlbumsPage(scope: 'global', limit: 100, offset: 0);
+          return fallback.items;
+        } catch (_) {}
+      }
+      throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить альбомы.');
+    }
+  }
+
+  /// Страница альбомов с пагинацией и серверным поиском
+  Future<PagedAlbums> getAlbumsPage({
+    String scope = 'library',
+    int limit = 50,
+    int offset = 0,
+    String? search,
+  }) async {
+    final safeLimit = limit.clamp(1, 100);
+    final path = scope == 'global' ? '/albums/global' : '/albums';
+    final params = <String, dynamic>{'limit': safeLimit, 'offset': offset};
+    final trimmed = search?.trim();
+    if (trimmed != null && trimmed.isNotEmpty) {
+      params['search'] = trimmed;
+    }
+    try {
+      final response = await _dio.get(path, queryParameters: params);
       final data = response.data;
       final list = (data is Map && data['items'] is List)
           ? data['items'] as List
           : (data is List ? data : []);
-      if (list.isEmpty && scope == 'library') {
-        // Fallback к глобальным альбомам
-        return await _fetchAlbums('global');
-      }
-      return list.map((a) => Album.fromJson(a as Map<String, dynamic>)).toList();
+      final total = (data is Map && data['total'] != null)
+          ? (data['total'] as num).toInt()
+          : list.length;
+      return PagedAlbums(
+        total: total,
+        offset: offset,
+        limit: safeLimit,
+        items: list.map((a) => Album.fromJson(a as Map<String, dynamic>)).toList(),
+      );
     } catch (e) {
-      if (scope == 'library') {
-        try {
-          return await _fetchAlbums('global');
-        } catch (_) {
-          // Глобальный каталог тоже недоступен — сообщаем наверх.
-        }
-      }
       throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить альбомы.');
     }
   }
@@ -858,10 +981,11 @@ class ApiService {
   }
 
   Future<List<Artist>> _fetchArtists(String scope, int safeLimit, int offset) async {
+    final path = scope == 'global' ? '/artists/global' : '/artists';
     try {
       final response = await _dio.get(
-        '/artists',
-        queryParameters: {'scope': scope, 'limit': safeLimit, 'offset': offset},
+        path,
+        queryParameters: {'limit': safeLimit, 'offset': offset},
       );
       final data = response.data;
       final list = (data is Map && data['items'] is List)
@@ -875,25 +999,30 @@ class ApiService {
       if (scope == 'library' && offset == 0) {
         try {
           return await _fetchArtists('global', safeLimit, 0);
-        } catch (_) {
-          // Глобальный каталог тоже недоступен — сообщаем наверх.
-        }
+        } catch (_) {}
       }
       throw ApiException.from(e, fallbackMessage: 'Не удалось загрузить исполнителей.');
     }
   }
 
-  /// Страница артистов вместе с общим количеством — для ленивой подгрузки.
+  /// Страница артистов вместе с общим количеством и серверным поиском
   Future<PagedArtists> getArtistsPage({
     String scope = 'library',
     int limit = 50,
     int offset = 0,
+    String? search,
   }) async {
     final safeLimit = limit.clamp(1, _artistLimitCap(scope));
+    final path = scope == 'global' ? '/artists/global' : '/artists';
+    final params = <String, dynamic>{'limit': safeLimit, 'offset': offset};
+    final trimmed = search?.trim();
+    if (trimmed != null && trimmed.isNotEmpty) {
+      params['search'] = trimmed;
+    }
     try {
       final response = await _dio.get(
-        '/artists',
-        queryParameters: {'scope': scope, 'limit': safeLimit, 'offset': offset},
+        path,
+        queryParameters: params,
       );
       final data = response.data;
       final list = (data is Map && data['items'] is List)

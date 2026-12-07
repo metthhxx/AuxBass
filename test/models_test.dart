@@ -4,6 +4,7 @@ import 'package:aux_player/models/album.dart';
 import 'package:aux_player/models/artist.dart';
 import 'package:aux_player/models/global_user.dart';
 import 'package:aux_player/models/music_tag.dart';
+import 'package:aux_player/models/paged_albums.dart';
 import 'package:aux_player/models/playlist.dart';
 import 'package:aux_player/models/track.dart';
 import 'package:aux_player/models/user.dart';
@@ -244,6 +245,24 @@ void main() {
       final t = MusicTag.fromJson({'tag': 'dnb', 'track_count': 3});
       expect(t.name, 'dnb');
       expect(t.count, 3);
+    });
+  });
+
+  group('PagedAlbums', () {
+    test('hasMore и nextOffset работают корректно', () {
+      final page = PagedAlbums(
+        total: 120,
+        offset: 50,
+        limit: 50,
+        items: List.generate(
+          50,
+          (i) => Album(id: i, title: 'Album $i', artist: 'Artist $i'),
+        ),
+      );
+      expect(page.hasMore, isTrue);
+      expect(page.nextOffset, 100);
+      expect(PagedAlbums.empty.hasMore, isFalse);
+      expect(PagedAlbums.empty.nextOffset, 0);
     });
   });
 }

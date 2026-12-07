@@ -43,7 +43,31 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
 
+  bool _isLoadingAllForSearch = false;
+
   bool get _hasMoreTracks => _tracks.length < _tracksTotal;
+
+  Future<void> _ensureAllTracksForSearch() async {
+    if (_isLoadingAllForSearch || !_hasMoreTracks) return;
+    _isLoadingAllForSearch = true;
+    try {
+      while (_hasMoreTracks && mounted) {
+        final page = await _apiService.getArtistTracksPage(
+          widget.artistName,
+          limit: _pageSize,
+          offset: _tracks.length,
+        );
+        if (!mounted || page.items.isEmpty) break;
+        setState(() {
+          final known = _tracks.map((t) => t.id).toSet();
+          _tracks.addAll(page.items.where((t) => !known.contains(t.id)));
+          _tracksTotal = page.total;
+        });
+      }
+    } catch (_) {} finally {
+      _isLoadingAllForSearch = false;
+    }
+  }
 
   /// Треки с учётом поиска по названию и исполнителю.
   List<Track> get _visibleTracks {
@@ -144,14 +168,23 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
     }
   }
 
-  void _playAll({bool shuffle = false}) {
+  Future<void> _playAll({bool shuffle = false}) async {
+    if (shuffle && _searchQuery.isEmpty && _hasMoreTracks) {
+      try {
+        final ids = await _apiService.getArtistTrackIds(widget.artistName, shuffle: true);
+        if (ids.isNotEmpty) {
+          await widget.audioHandler.playLazyShuffle(ids);
+          return;
+        }
+      } catch (_) {}
+    }
     final source = _visibleTracks;
     if (source.isEmpty) return;
     final list = List<Track>.from(source);
     if (shuffle) {
       list.shuffle();
     }
-    widget.audioHandler.playTrackList(list, 0);
+    await widget.audioHandler.playTrackList(list, 0);
   }
 
   @override
@@ -312,8 +345,13 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                   const SizedBox(height: 16),
                   TextField(
                     controller: _searchController,
-                    onChanged: (val) =>
-                        setState(() => _searchQuery = val.trim()),
+                    onChanged: (val) {
+                      final trimmed = val.trim();
+                      setState(() => _searchQuery = trimmed);
+                      if (trimmed.isNotEmpty && _hasMoreTracks) {
+                        _ensureAllTracksForSearch();
+                      }
+                    },
                     textInputAction: TextInputAction.search,
                     style: const TextStyle(
                         color: AppTheme.textPrimary, fontSize: 14),
