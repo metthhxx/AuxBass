@@ -1,25 +1,33 @@
 import 'package:flutter/material.dart';
 
 class AppTheme {
-  // Фирменные цвета сайта aux.ganj4craft.ru + Material You 3
-  static const Color accent = Color(0xFF1DB954);       // --c-accent
-  static const Color accentLight = Color(0xFF1ED760);  // --c-accent-light
-  static const Color accentDark = Color(0xFF169C46);   // --c-accent-dark
-  static const Color accentGlow = Color(0x591DB954);   // --c-accent-glow rgba(29, 185, 84, 0.35)
-  static const Color accentText = Color(0xFF000000);   // --c-accent-text
+  static const Color accent = Color(0xFF1DB954);
+  static const Color accentLight = Color(0xFF1ED760);
+  static const Color accentDark = Color(0xFF169C46);
+  static const Color accentGlow = Color(0x661DB954);
+  static const Color accentText = Color(0xFF000000);
 
-  // Material You 3 Dark Surfaces (с легким зеленым оттенком)
-  static const Color bg0 = Color(0xFF0D0F0D);          // Основной глубокий фон
-  static const Color bg1 = Color(0xFF131714);          // Surface container lowest
-  static const Color bg2 = Color(0xFF1A211B);          // Surface container low / Card
-  static const Color bg3 = Color(0xFF222B24);          // Surface container / Input
-  static const Color bg4 = Color(0xFF2B362D);          // Surface container high / Border
+  static const Color secondary = Color(0xFF00BCD4);
+  static const Color secondaryGlow = Color(0x4D00BCD4);
 
-  // Тексты
-  static const Color textPrimary = Color(0xFFF1F5F1);  // High emphasis text
-  static const Color textSecondary = Color(0xFFA5B2A7);// Medium emphasis text
-  // Осветлён до контраста ≥4.5:1 на bg0/bg1 (WCAG AA для мелкого текста)
-  static const Color textMuted = Color(0xFF8A968C);
+  static const Color success = Color(0xFF4CAF50);
+  static const Color warning = Color(0xFFFFA000);
+  static const Color error = Color(0xFFF44336);
+
+  static const Color bg0 = Color(0xFF0D0D0D);
+  static const Color bg1 = Color(0xFF121212);
+  static const Color bg2 = Color(0xFF1A1A1A);
+  static const Color bg3 = Color(0xFF222222);
+  static const Color bg4 = Color(0xFF2A2A2A);
+
+  static const Color textPrimary = Color(0xFFFFFFFF);
+  static const Color textSecondary = Color(0xFFB3B3B3);
+  static const Color textMuted = Color(0xFF808080);
+  static const Color textDim = Color(0xFF555555);
+
+  static const Color shadowDark = Color(0xB8000000);
+  static const Color shadowLight = Color(0x0EFFFFFF);
+  static const Color borderNeu = Color(0x09FFFFFF);
 
   static ThemeData get darkTheme {
     return ThemeData(
@@ -30,14 +38,17 @@ class AppTheme {
       colorScheme: const ColorScheme.dark(
         primary: accent,
         onPrimary: accentText,
-        secondary: accentLight,
+        secondary: secondary,
         onSecondary: accentText,
+        error: error,
+        onError: textPrimary,
         surface: bg0,
         surfaceContainerLow: bg1,
         surfaceContainer: bg2,
         surfaceContainerHigh: bg3,
         surfaceContainerHighest: bg4,
         onSurface: textPrimary,
+        outline: bg4,
       ),
       appBarTheme: const AppBarTheme(
         backgroundColor: bg0,
