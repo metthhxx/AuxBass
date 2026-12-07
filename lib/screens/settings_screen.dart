@@ -264,6 +264,98 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  static const List<({int id, String label, IconData icon})> _startupTabs = [
+    (id: PlayerSettingsService.startupTabLast, label: 'Последний открытый', icon: Icons.history_toggle_off_rounded),
+    (id: 0, label: 'Главная', icon: Icons.home_rounded),
+    (id: 1, label: 'Поиск', icon: Icons.search_rounded),
+    (id: 2, label: 'Библиотека', icon: Icons.library_music_rounded),
+    (id: 3, label: 'Любимые', icon: Icons.favorite_rounded),
+    (id: 4, label: 'Кенты', icon: Icons.people_rounded),
+  ];
+
+  static const List<({int id, String label, IconData icon})> _libraryFilters = [
+    (id: 0, label: 'Обзор', icon: Icons.dashboard_rounded),
+    (id: 1, label: 'Все треки', icon: Icons.audiotrack_rounded),
+    (id: 2, label: 'Плейлисты', icon: Icons.queue_music_rounded),
+    (id: 3, label: 'Альбомы', icon: Icons.album_rounded),
+    (id: 4, label: 'Артисты', icon: Icons.person_rounded),
+    (id: 5, label: 'История', icon: Icons.history_rounded),
+  ];
+
+  String _startupTabLabel(int idx) {
+    for (final item in _startupTabs) {
+      if (item.id == idx) return item.label;
+    }
+    return 'Последний открытый';
+  }
+
+  String _libraryFilterLabel(int idx) {
+    for (final item in _libraryFilters) {
+      if (item.id == idx) return item.label;
+    }
+    return 'Обзор';
+  }
+
+  void _showOptionPicker({
+    required String title,
+    required List<({int id, String label, IconData icon})> options,
+    required int selectedId,
+    required ValueChanged<int> onSelected,
+  }) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: AppTheme.bg1,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.bold,
+                    color: AppTheme.textPrimary,
+                  ),
+                ),
+              ),
+              ...options.map((opt) {
+                final isSelected = opt.id == selectedId;
+                return ListTile(
+                  leading: Icon(
+                    opt.icon,
+                    color: isSelected ? AppTheme.accentLight : AppTheme.textSecondary,
+                  ),
+                  title: Text(
+                    opt.label,
+                    style: TextStyle(
+                      fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                      color: isSelected ? AppTheme.accentLight : AppTheme.textPrimary,
+                    ),
+                  ),
+                  trailing: isSelected
+                      ? const Icon(Icons.check_rounded, color: AppTheme.accentLight)
+                      : null,
+                  onTap: () {
+                    onSelected(opt.id);
+                    Navigator.pop(ctx);
+                  },
+                );
+              }),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildSectionHeader(String title) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
@@ -487,6 +579,53 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ],
             ),
+          ),
+
+          // Раздел: Запуск приложения
+          _buildSectionHeader('Запуск приложения'),
+          ValueListenableBuilder<int>(
+            valueListenable: PlayerSettingsService.startupTabNotifier,
+            builder: (context, startupTab, _) {
+              return Card(
+                margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                child: Column(
+                  children: [
+                    ListTile(
+                      leading: const Icon(Icons.explore_rounded, color: AppTheme.accentLight),
+                      title: const Text('Стартовый раздел', style: TextStyle(fontWeight: FontWeight.w600, color: AppTheme.textPrimary)),
+                      subtitle: Text(_startupTabLabel(startupTab), style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
+                      trailing: const Icon(Icons.chevron_right_rounded, color: AppTheme.textMuted),
+                      onTap: () => _showOptionPicker(
+                        title: 'Стартовый раздел',
+                        options: _startupTabs,
+                        selectedId: startupTab,
+                        onSelected: PlayerSettingsService.setStartupTab,
+                      ),
+                    ),
+                    if (startupTab == 2) ...[
+                      const Divider(height: 1, indent: 56, color: AppTheme.bg4),
+                      ValueListenableBuilder<int>(
+                        valueListenable: PlayerSettingsService.startupLibraryFilterNotifier,
+                        builder: (context, libFilter, _) {
+                          return ListTile(
+                            leading: const Icon(Icons.library_music_rounded, color: AppTheme.accentLight),
+                            title: const Text('Подраздел библиотеки', style: TextStyle(fontWeight: FontWeight.w600, color: AppTheme.textPrimary)),
+                            subtitle: Text(_libraryFilterLabel(libFilter), style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
+                            trailing: const Icon(Icons.chevron_right_rounded, color: AppTheme.textMuted),
+                            onTap: () => _showOptionPicker(
+                              title: 'Подраздел библиотеки',
+                              options: _libraryFilters,
+                              selectedId: libFilter,
+                              onSelected: PlayerSettingsService.setStartupLibraryFilter,
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ],
+                ),
+              );
+            },
           ),
 
           // Раздел: Воспроизведение и кэш

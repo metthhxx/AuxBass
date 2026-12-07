@@ -21,6 +21,7 @@ import '../services/auth_service.dart';
 import '../services/deep_link_service.dart';
 import '../services/nav_state_service.dart';
 import '../services/paged_virtual_controller.dart';
+import '../services/player_settings_service.dart';
 import '../services/update_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/library_overview_dashboard.dart';
@@ -98,6 +99,7 @@ class _HomeScreenState extends State<HomeScreen> {
   int _searchSourceIndex = 0;
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchTabFocusNode = FocusNode();
 
   // Серверный поиск по всем 4800+ трекам сайта
   List<Track> _serverSearchResults = [];
@@ -117,7 +119,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _lastLocalQuery = '';
 
   // Контроллер для свайпов между 5 вкладками
-  late final PageController _pageController;
+  late PageController _pageController;
 
   // Библиотека: фильтр подкатегорий (0 - Все треки, 1 - Плейлисты, 2 - Альбомы, 3 - Артисты, 4 - История)
   int _libraryFilterIndex = 0;
@@ -126,7 +128,9 @@ class _HomeScreenState extends State<HomeScreen> {
   // Раньше поиск был только на вкладке «Поиск»; теперь фильтр есть
   // в Библиотеке, Любимых, а также на экранах плейлиста и артиста.
   String _librarySearchQuery = '';
+  bool _isLibrarySearchOpen = false;
   final TextEditingController _librarySearchController = TextEditingController();
+  final FocusNode _librarySearchFocusNode = FocusNode();
   Timer? _librarySearchDebounce;
   final List<Track> _librarySearchResults = [];
   int _librarySearchPage = 1;
@@ -195,6 +199,14 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    final startupTab = PlayerSettingsService.startupTabNotifier.value;
+    if (startupTab != PlayerSettingsService.startupTabLast) {
+      _currentNavIndex = startupTab;
+      _navIndexNotifier.value = startupTab;
+      if (startupTab == 2) {
+        _libraryFilterIndex = PlayerSettingsService.startupLibraryFilterNotifier.value;
+      }
+    }
     _pageController = PageController(initialPage: _currentNavIndex);
     _initVirtualControllers();
     _globalScrollController.addListener(_onGlobalScroll);
@@ -441,36 +453,44 @@ class _HomeScreenState extends State<HomeScreen> {
         duration: const Duration(milliseconds: 260),
         curve: Curves.easeOutCubic,
       );
+    } else {
+      _syncPageController(idx);
+    }
+  }
+
+  void _syncPageController(int targetIndex) {
+    if (_pageController.hasClients) {
+      if (_pageController.page?.round() != targetIndex) {
+        _pageController.jumpToPage(targetIndex);
+      }
+    } else if (_pageController.initialPage != targetIndex) {
+      _pageController.dispose();
+      _pageController = PageController(initialPage: targetIndex);
     }
   }
 
   /// Восстанавливает выбранный раздел и под-табы после перезапуска.
-  ///
-  /// `PageController` создаётся синхронно с `initialPage: 0`, поэтому
-  /// после чтения prefs перескакиваем на нужную страницу через
-  /// `jumpToPage` — без анимации, чтобы не мигало.
   Future<void> _restoreNavState() async {
     final state = await NavStateService.load();
     if (!mounted) return;
-    _currentNavIndex = state.navIndex;
-    _navIndexNotifier.value = state.navIndex;
+    final startupTab = PlayerSettingsService.startupTabNotifier.value;
+    final targetNavIndex = startupTab == PlayerSettingsService.startupTabLast
+        ? state.navIndex
+        : startupTab;
+    final targetLibraryFilter = startupTab == 2
+        ? PlayerSettingsService.startupLibraryFilterNotifier.value
+        : state.libraryFilter;
+
+    _currentNavIndex = targetNavIndex;
+    _navIndexNotifier.value = targetNavIndex;
     setState(() {
-      _libraryFilterIndex = state.libraryFilter;
+      _libraryFilterIndex = targetLibraryFilter;
       _searchSourceIndex = state.searchSource;
       _kentySubTab = state.kentySubTab;
       _albumsScopeIndex = state.albumsScope;
       _artistsScopeIndex = state.artistsScope;
+      _syncPageController(targetNavIndex);
     });
-    if (_pageController.hasClients) {
-      _pageController.jumpToPage(state.navIndex);
-    } else {
-      // Первый кадр ещё не отрисован — дождёмся его.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _pageController.hasClients) {
-          _pageController.jumpToPage(state.navIndex);
-        }
-      });
-    }
   }
 
   // --- Персистентность навигации -------------------------------------------
@@ -479,7 +499,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _setNavIndex(int idx) {
     if (_currentNavIndex == idx) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     _currentNavIndex = idx;
+    if (idx != 2 && _isLibrarySearchOpen) {
+      _isLibrarySearchOpen = false;
+    }
     // E5: без setState — перестраиваются только подписчики нотификатора.
     _navIndexNotifier.value = idx;
     NavStateService.saveNavIndex(idx);
@@ -487,8 +511,77 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _setLibraryFilter(int idx) {
     if (_libraryFilterIndex == idx) return;
-    setState(() => _libraryFilterIndex = idx);
+    final hadSearch = _librarySearchQuery.isNotEmpty;
+    _librarySearchDebounce?.cancel();
+    if (hadSearch) {
+      _librarySearchController.clear();
+    }
+    setState(() {
+      _libraryFilterIndex = idx;
+      _isLibrarySearchOpen = false;
+      _librarySearchQuery = '';
+    });
+    if (hadSearch) {
+      _libraryVirtual.reset();
+      _albumsVirtual.reset();
+      _artistsVirtual.reset();
+    } else if (idx == 0) {
+      _libraryVirtual.onScrollEnd(0, 5);
+      _albumsVirtual.onScrollEnd(0, 10);
+      _artistsVirtual.onScrollEnd(0, 10);
+    }
     NavStateService.saveLibraryFilter(idx);
+  }
+
+  void _closeLibrarySearch() {
+    _librarySearchDebounce?.cancel();
+    final hadQuery = _librarySearchQuery.isNotEmpty;
+    _librarySearchController.clear();
+    setState(() {
+      _isLibrarySearchOpen = false;
+      _librarySearchQuery = '';
+    });
+    if (hadQuery) {
+      if (_libraryFilterIndex == 0 || _libraryFilterIndex == 1) {
+        _performLibraryTracksSearch('');
+      } else if (_libraryFilterIndex == 3) {
+        _performAlbumsSearch('');
+      } else if (_libraryFilterIndex == 4) {
+        _performArtistsSearch('');
+      }
+    }
+  }
+
+  void _onLibrarySearchChanged(String val) {
+    final trimmed = val.trim();
+    setState(() => _librarySearchQuery = trimmed);
+    _librarySearchDebounce?.cancel();
+    _librarySearchDebounce = Timer(const Duration(milliseconds: 400), () {
+      if (_libraryFilterIndex == 0 || _libraryFilterIndex == 1) {
+        _performLibraryTracksSearch(trimmed);
+      } else if (_libraryFilterIndex == 3) {
+        _performAlbumsSearch(trimmed);
+      } else if (_libraryFilterIndex == 4) {
+        _performArtistsSearch(trimmed);
+      }
+    });
+  }
+
+  String _getLibrarySectionTitle() {
+    switch (_libraryFilterIndex) {
+      case 1:
+        return 'Все треки';
+      case 2:
+        return 'Плейлисты';
+      case 3:
+        return 'Альбомы';
+      case 4:
+        return 'Артисты';
+      case 5:
+        return 'История';
+      default:
+        return 'Библиотека';
+    }
   }
 
   void _setSearchSource(int idx) {
@@ -565,9 +658,11 @@ class _HomeScreenState extends State<HomeScreen> {
     _artistsScrollController.dispose();
     _pageController.dispose();
     _searchController.dispose();
+    _searchTabFocusNode.dispose();
     _navIndexNotifier.dispose();
     _kentySearchController.dispose();
     _librarySearchController.dispose();
+    _librarySearchFocusNode.dispose();
     _favoritesSearchController.dispose();
     super.dispose();
   }
@@ -624,6 +719,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _playlists = results[3] as List<Playlist>;
           _globalUsers = results[4] as List<GlobalUser>;
           _isLoading = false;
+          _syncPageController(_currentNavIndex);
         });
       }
 
@@ -638,6 +734,7 @@ class _HomeScreenState extends State<HomeScreen> {
         setState(() {
           _errorMessage = apiErrorMessage(e);
           _isLoading = false;
+          _syncPageController(_currentNavIndex);
         });
       }
     }
@@ -1576,19 +1673,96 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppTheme.bg0,
-      appBar: AppBar(
-        title: ValueListenableBuilder<int>(
-          valueListenable: _navIndexNotifier,
-          builder: (context, idx, _) => Text(_getTabTitle(idx)),
-        ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.refresh_rounded, color: AppTheme.textSecondary),
-            tooltip: 'Обновить',
-            onPressed: _loadAllData,
-          ),
+    return ValueListenableBuilder<int>(
+      valueListenable: _navIndexNotifier,
+      builder: (context, navIdx, _) {
+        final bool isLibraryTab = navIdx == 2;
+        final bool showLibraryBack =
+            isLibraryTab && (_libraryFilterIndex != 0 || _isLibrarySearchOpen);
+
+        return PopScope(
+          canPop: !showLibraryBack,
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop || !isLibraryTab) return;
+            if (_isLibrarySearchOpen) {
+              _closeLibrarySearch();
+            } else if (_libraryFilterIndex != 0) {
+              _setLibraryFilter(0);
+            }
+          },
+          child: Scaffold(
+            backgroundColor: AppTheme.bg0,
+            appBar: AppBar(
+              automaticallyImplyLeading: false,
+              leading: showLibraryBack
+                  ? IconButton(
+                      icon: const Icon(
+                        Icons.arrow_back_ios_new_rounded,
+                        color: AppTheme.textPrimary,
+                        size: 20,
+                      ),
+                      tooltip: 'Назад',
+                      onPressed: () {
+                        if (_isLibrarySearchOpen) {
+                          _closeLibrarySearch();
+                        } else {
+                          _setLibraryFilter(0);
+                        }
+                      },
+                    )
+                  : null,
+              title: isLibraryTab && _isLibrarySearchOpen
+                  ? TextField(
+                      controller: _librarySearchController,
+                      focusNode: _librarySearchFocusNode,
+                      onChanged: _onLibrarySearchChanged,
+                      onTapOutside: (_) => _librarySearchFocusNode.unfocus(),
+                      textInputAction: TextInputAction.search,
+                      style: const TextStyle(color: AppTheme.textPrimary, fontSize: 15),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: _libraryFilterIndex == 3
+                            ? 'Поиск альбома или артиста...'
+                            : _libraryFilterIndex == 4
+                                ? 'Поиск артиста...'
+                                : 'Поиск трека или артиста...',
+                        hintStyle: const TextStyle(color: AppTheme.textMuted, fontSize: 14),
+                        filled: true,
+                        fillColor: AppTheme.bg2,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    )
+                  : Text(isLibraryTab ? _getLibrarySectionTitle() : _getTabTitle(navIdx)),
+              actions: [
+                if (isLibraryTab && _libraryFilterIndex != 2)
+                  IconButton(
+                    icon: Icon(
+                      _isLibrarySearchOpen ? Icons.close_rounded : Icons.search_rounded,
+                      color: _isLibrarySearchOpen ? AppTheme.accentLight : AppTheme.textSecondary,
+                    ),
+                    tooltip: _isLibrarySearchOpen ? 'Закрыть поиск' : 'Поиск в библиотеке',
+                    onPressed: () {
+                      if (_isLibrarySearchOpen) {
+                        _closeLibrarySearch();
+                      } else {
+                        setState(() => _isLibrarySearchOpen = true);
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (mounted && _isLibrarySearchOpen) {
+                            _librarySearchFocusNode.requestFocus();
+                          }
+                        });
+                      }
+                    },
+                  ),
+                IconButton(
+                  icon: const Icon(Icons.refresh_rounded, color: AppTheme.textSecondary),
+                  tooltip: 'Обновить',
+                  onPressed: _loadAllData,
+                ),
           PopupMenuButton<String>(
             offset: const Offset(0, 48),
             color: AppTheme.bg2,
@@ -1761,6 +1935,9 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
       ),
+        ),
+      );
+      },
     );
   }
 
@@ -1986,6 +2163,7 @@ class _HomeScreenState extends State<HomeScreen> {
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
           child: SearchBar(
             controller: _searchController,
+            focusNode: _searchTabFocusNode,
             onChanged: (val) {
               final trimmed = val.trim();
               setState(() => _searchQuery = trimmed);
@@ -2607,186 +2785,96 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // ================= 3. БИБЛИОТЕКА (ОБЗОР + ТРЕКИ + ПЛЕЙЛИСТЫ + АЛЬБОМЫ + АРТИСТЫ + ИСТОРИЯ) =================
+  // ================= 3. БИБЛИОТЕКА (ОБЗОР + ПОДРАЗДЕЛЫ БЕЗ ТАБОВ, С КНОПКОЙ НАЗАД И ПОИСКОМ В ШАПКЕ) =================
   Widget _buildLibraryTab() {
-    return Column(
-      children: [
-        // Подкатегории: Обзор, Все треки, Плейлисты, Альбомы, Артисты, История
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _buildCategoryChip(
-                  label: 'Обзор',
-                  isSelected: _libraryFilterIndex == 0,
-                  onSelected: () => _setLibraryFilter(0),
-                ),
-                const SizedBox(width: 8),
-                _buildCategoryChip(
-                  label: _totalLibraryTracks > 0
-                      ? 'Все треки ($_totalLibraryTracks)'
-                      : 'Все треки (${_allTracks.length})',
-                  isSelected: _libraryFilterIndex == 1,
-                  onSelected: () => _setLibraryFilter(1),
-                ),
-                const SizedBox(width: 8),
-                _buildCategoryChip(
-                  label: 'Плейлисты (${_playlists.length})',
-                  isSelected: _libraryFilterIndex == 2,
-                  onSelected: () => _setLibraryFilter(2),
-                ),
-                const SizedBox(width: 8),
-                _buildCategoryChip(
-                  label: _albumsVirtual.total > 0
-                      ? 'Альбомы (${_albumsVirtual.total})'
-                      : 'Альбомы',
-                  isSelected: _libraryFilterIndex == 3,
-                  onSelected: () {
-                    _setLibraryFilter(3);
-                    if (_albumsVirtual.total == 0) _loadAlbums();
-                  },
-                ),
-                const SizedBox(width: 8),
-                _buildCategoryChip(
-                  label: _artistsVirtual.total > 0
-                      ? 'Артисты (${_artistsVirtual.total})'
-                      : 'Артисты',
-                  isSelected: _libraryFilterIndex == 4,
-                  onSelected: () {
-                    _setLibraryFilter(4);
-                    if (_artistsVirtual.total == 0) _loadArtists();
-                  },
-                ),
-                const SizedBox(width: 8),
-                _buildCategoryChip(
-                  label: 'История (${_historyTracks.length})',
-                  isSelected: _libraryFilterIndex == 5,
-                  onSelected: () => _setLibraryFilter(5),
-                ),
-              ],
+    if (_libraryFilterIndex == 0 && _librarySearchQuery.isEmpty) {
+      return LibraryOverviewDashboard(
+        libraryVirtual: _libraryVirtual,
+        albumsVirtual: _albumsVirtual,
+        artistsVirtual: _artistsVirtual,
+        playlists: _playlists,
+        historyTracks: _historyTracks,
+        audioHandler: widget.audioHandler,
+        onShuffleAll: () => _startLibraryShuffle(likedOnly: false),
+        onOpenTracks: () => _setLibraryFilter(1),
+        onOpenPlaylists: () => _setLibraryFilter(2),
+        onOpenAlbums: () {
+          _setLibraryFilter(3);
+          if (_albumsVirtual.total == 0) _loadAlbums();
+        },
+        onOpenArtists: () {
+          _setLibraryFilter(4);
+          if (_artistsVirtual.total == 0) _loadArtists();
+        },
+        onOpenHistory: () => _setLibraryFilter(5),
+        onCreatePlaylist: _showCreatePlaylistDialog,
+        onOpenPlaylist: _openPlaylistTracks,
+        onOpenAlbum: (alb) {
+          FocusManager.instance.primaryFocus?.unfocus();
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => AlbumDetailScreen(
+                albumId: alb.id,
+                initialAlbum: alb,
+                audioHandler: widget.audioHandler,
+              ),
             ),
-          ),
-        ),
+          );
+        },
+        onOpenArtist: (art) {
+          FocusManager.instance.primaryFocus?.unfocus();
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => ArtistDetailScreen(
+                artistName: art.name,
+                initialArtist: art,
+                audioHandler: widget.audioHandler,
+              ),
+            ),
+          );
+        },
+      );
+    }
 
-        // Поиск внутри раздела (кроме плейлистов)
-        if (_libraryFilterIndex != 2)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-            child: _buildSectionSearchField(
-              controller: _librarySearchController,
-              hint: _libraryFilterIndex == 3
-                  ? 'Поиск альбома или артиста...'
-                  : _libraryFilterIndex == 4
-                      ? 'Поиск артиста...'
-                      : 'Поиск трека или артиста...',
-              onChanged: (val) {
-                final trimmed = val.trim();
-                setState(() => _librarySearchQuery = trimmed);
-                _librarySearchDebounce?.cancel();
-                _librarySearchDebounce = Timer(const Duration(milliseconds: 400), () {
-                  if (_libraryFilterIndex == 0 || _libraryFilterIndex == 1) {
-                    _performLibraryTracksSearch(trimmed);
-                  } else if (_libraryFilterIndex == 3) {
-                    _performAlbumsSearch(trimmed);
-                  } else if (_libraryFilterIndex == 4) {
-                    _performArtistsSearch(trimmed);
-                  }
-                });
+    if (_libraryFilterIndex == 0 || _libraryFilterIndex == 1) {
+      return VirtualPagedListView<Track>(
+        controller: _libraryVirtual,
+        scrollController: _libraryScrollController,
+        itemExtent: 66.0,
+        emptyText: _librarySearchQuery.isEmpty
+            ? 'В библиотеке пока нет треков'
+            : 'Ничего не найдено по запросу «$_librarySearchQuery»',
+        skeletonBuilder: (_) => const TrackSkeleton(),
+        itemBuilder: (context, track, i) {
+          return TrackPlayingBuilder(
+            currentTrack: widget.audioHandler.currentTrackNotifier,
+            trackId: track.id,
+            builder: (context, isPlaying) => TrackTile(
+              track: track,
+              isPlaying: isPlaying,
+              audioHandler: widget.audioHandler,
+              onTap: () {
+                final loaded = _libraryVirtual.loadedItems;
+                final idx = loaded.indexWhere((t) => t.id == track.id);
+                widget.audioHandler.playTrackList(loaded, idx >= 0 ? idx : 0);
               },
             ),
-          ),
+          );
+        },
+      );
+    }
 
-        // Контент подкатегории
-        Expanded(
-          child: (_libraryFilterIndex == 0 && _librarySearchQuery.isEmpty)
-              ? LibraryOverviewDashboard(
-                  libraryVirtual: _libraryVirtual,
-                  albumsVirtual: _albumsVirtual,
-                  artistsVirtual: _artistsVirtual,
-                  playlists: _playlists,
-                  historyTracks: _historyTracks,
-                  audioHandler: widget.audioHandler,
-                  onShuffleAll: () => _startLibraryShuffle(likedOnly: false),
-                  onOpenTracks: () => _setLibraryFilter(1),
-                  onOpenPlaylists: () => _setLibraryFilter(2),
-                  onOpenAlbums: () {
-                    _setLibraryFilter(3);
-                    if (_albumsVirtual.total == 0) _loadAlbums();
-                  },
-                  onOpenArtists: () {
-                    _setLibraryFilter(4);
-                    if (_artistsVirtual.total == 0) _loadArtists();
-                  },
-                  onOpenHistory: () => _setLibraryFilter(5),
-                  onCreatePlaylist: _showCreatePlaylistDialog,
-                  onOpenPlaylist: _openPlaylistTracks,
-                  onOpenAlbum: (alb) {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => AlbumDetailScreen(
-                          albumId: alb.id,
-                          initialAlbum: alb,
-                          audioHandler: widget.audioHandler,
-                        ),
-                      ),
-                    );
-                  },
-                  onOpenArtist: (art) {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => ArtistDetailScreen(
-                          artistName: art.name,
-                          initialArtist: art,
-                          audioHandler: widget.audioHandler,
-                        ),
-                      ),
-                    );
-                  },
-                )
-              : (_libraryFilterIndex == 0 || _libraryFilterIndex == 1)
-                  ? VirtualPagedListView<Track>(
-                      controller: _libraryVirtual,
-                      scrollController: _libraryScrollController,
-                      itemExtent: 66.0,
-                      emptyText: _librarySearchQuery.isEmpty
-                          ? 'В библиотеке пока нет треков'
-                          : 'Ничего не найдено по запросу «$_librarySearchQuery»',
-                      skeletonBuilder: (_) => const TrackSkeleton(),
-                      itemBuilder: (context, track, i) {
-                        return TrackPlayingBuilder(
-                          currentTrack: widget.audioHandler.currentTrackNotifier,
-                          trackId: track.id,
-                          builder: (context, isPlaying) => TrackTile(
-                            track: track,
-                            isPlaying: isPlaying,
-                            audioHandler: widget.audioHandler,
-                            onTap: () {
-                              final loaded = _libraryVirtual.loadedItems;
-                              final idx = loaded.indexWhere((t) => t.id == track.id);
-                              widget.audioHandler.playTrackList(loaded, idx >= 0 ? idx : 0);
-                            },
-                          ),
-                        );
-                      },
-                    )
-                  : _libraryFilterIndex == 2
-                      ? _buildPlaylistsView()
-                      : _libraryFilterIndex == 3
-                          ? _buildAlbumsView()
-                          : _libraryFilterIndex == 4
-                              ? _buildArtistsView()
-                              : _buildLibraryTracksList(
-                                  _filterList(_historyTracks, _librarySearchQuery),
-                                  _librarySearchQuery.isEmpty
-                                      ? 'История прослушиваний пуста'
-                                      : 'Ничего не найдено по запросу «$_librarySearchQuery»',
-                                ),
-        ),
-      ],
+    if (_libraryFilterIndex == 2) return _buildPlaylistsView();
+    if (_libraryFilterIndex == 3) return _buildAlbumsView();
+    if (_libraryFilterIndex == 4) return _buildArtistsView();
+
+    return _buildLibraryTracksList(
+      _filterList(_historyTracks, _librarySearchQuery),
+      _librarySearchQuery.isEmpty
+          ? 'История прослушиваний пуста'
+          : 'Ничего не найдено по запросу «$_librarySearchQuery»',
     );
   }
 
@@ -3238,6 +3326,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openPlaylistTracks(Playlist playlist) async {
+    FocusManager.instance.primaryFocus?.unfocus();
     final deleted = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
