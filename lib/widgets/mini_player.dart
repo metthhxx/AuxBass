@@ -6,6 +6,8 @@ import 'package:just_audio/just_audio.dart';
 import '../models/track.dart';
 import '../screens/now_playing_screen.dart';
 import '../services/audio_player_handler.dart';
+import '../services/cover_palette_service.dart';
+import '../services/player_settings_service.dart';
 import '../theme/app_theme.dart';
 import 'now_playing_route.dart';
 
@@ -25,6 +27,32 @@ class _MiniPlayerState extends State<MiniPlayer> {
   bool _verticalLocked = false;
   bool _horizontalLocked = false;
   VelocityTracker? _velocityTracker;
+  String? _prewarmedCoverUrl;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.audioHandler.currentTrackNotifier.addListener(_prewarmCoverPalette);
+    _prewarmCoverPalette();
+  }
+
+  @override
+  void dispose() {
+    widget.audioHandler.currentTrackNotifier.removeListener(_prewarmCoverPalette);
+    super.dispose();
+  }
+
+  void _prewarmCoverPalette() {
+    if (!PlayerSettingsService.dynamicThemeNotifier.value) return;
+    final url = widget.audioHandler.currentTrackNotifier.value?.fullCoverUrl;
+    if (url == null || url == _prewarmedCoverUrl) return;
+    _prewarmedCoverUrl = url;
+    Future<void>.delayed(const Duration(milliseconds: 250), () {
+      if (mounted && PlayerSettingsService.dynamicThemeNotifier.value) {
+        CoverPaletteService.get(url);
+      }
+    });
+  }
 
   void _openPlayer() {
     if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;

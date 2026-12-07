@@ -94,8 +94,8 @@ class NowPlayingPageRoute<T> extends PageRoute<T> {
     final c = controller;
     if (c == null) return;
 
-    final openThreshold = (initialProgress + 0.10).clamp(0.16, 0.45);
-    final shouldOpen = velocity < -150 || (velocity <= 200 && c.value > openThreshold);
+    final openThreshold = (initialProgress + 0.04).clamp(0.10, 0.45);
+    final shouldOpen = velocity < -50 || (velocity <= 180 && c.value > openThreshold);
     if (shouldOpen) {
       final remaining = (1.0 - c.value).clamp(0.0, 1.0);
       final ms = (transitionDuration.inMilliseconds * remaining).round().clamp(140, 320);
@@ -147,8 +147,13 @@ class NowPlayingPageRoute<T> extends PageRoute<T> {
     Widget child,
   ) {
     final t = animation.value.clamp(0.0, 1.0);
-    final topRadius = 24.0 * (1.0 - t);
     final scrimAlpha = (0.72 * t).clamp(0.0, 0.72);
+    final sheet = t < 0.995
+        ? ClipRRect(
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+            child: child,
+          )
+        : child;
 
     return Stack(
       fit: StackFit.expand,
@@ -160,12 +165,7 @@ class NowPlayingPageRoute<T> extends PageRoute<T> {
         ),
         FractionalTranslation(
           translation: Offset(0.0, 1.0 - t),
-          child: ClipRRect(
-            borderRadius: topRadius > 0.5
-                ? BorderRadius.vertical(top: Radius.circular(topRadius))
-                : BorderRadius.zero,
-            child: child,
-          ),
+          child: sheet,
         ),
       ],
     );
