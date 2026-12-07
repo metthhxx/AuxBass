@@ -6,10 +6,13 @@ import '../models/track.dart';
 import '../services/api_exception.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
+import '../services/paged_virtual_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/skeleton_widgets.dart';
 import '../widgets/track_playing_builder.dart';
 import '../widgets/track_tile.dart';
+import '../widgets/virtual_paged_list.dart';
 import 'album_detail_screen.dart';
 
 class ArtistDetailScreen extends StatefulWidget {
@@ -29,23 +32,23 @@ class ArtistDetailScreen extends StatefulWidget {
 }
 
 class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
-  static const int _pageSize = 100;
+  static const int _pageSize = 50;
 
   final ApiService _apiService = ApiService();
   final ScrollController _scrollController = ScrollController();
+  late final PagedVirtualController<Track> _tracksController;
 
   Artist? _artist;
   List<Track> _tracks = [];
   int _tracksTotal = 0;
   bool _isLoading = true;
-  bool _isLoadingMore = false;
   String? _error;
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
 
   bool _isLoadingAllForSearch = false;
 
-  bool get _hasMoreTracks => _tracks.length < _tracksTotal;
+  bool get _hasMoreTracks => _tracksController.total > _tracks.length || _tracks.length < _tracksTotal;
 
   Future<void> _ensureAllTracksForSearch() async {
     if (_isLoadingAllForSearch || !_hasMoreTracks) return;
@@ -83,25 +86,27 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
   @override
   void initState() {
     super.initState();
-    _scrollController.addListener(_onScroll);
+    _tracksController = PagedVirtualController<Track>(
+      pageSize: _pageSize,
+      fetchPage: (offset, limit, cancelToken) async {
+        final page = await _apiService.getArtistTracksPage(
+          widget.artistName,
+          limit: limit,
+          offset: offset,
+          cancelToken: cancelToken,
+        );
+        return PagedSlice(items: page.items, total: page.total);
+      },
+    );
     _loadArtist();
   }
 
   @override
   void dispose() {
-    _scrollController.removeListener(_onScroll);
+    _tracksController.dispose();
     _scrollController.dispose();
     _searchController.dispose();
     super.dispose();
-  }
-
-  void _onScroll() {
-    if (!_scrollController.hasClients) return;
-    final position = _scrollController.position;
-    // Догружаем заранее, чтобы список не «замирал» на краю.
-    if (position.pixels >= position.maxScrollExtent - 400) {
-      _loadMoreTracks();
-    }
   }
 
   Future<void> _loadArtist() async {
@@ -124,6 +129,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
       final firstPage = results[1] as PagedTracks;
 
       if (mounted) {
+        _tracksController.seedInitial(firstPage.items, firstPage.total);
         setState(() {
           _artist = artistInfo;
           _tracks = List<Track>.from(firstPage.items);
@@ -142,32 +148,6 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
     }
   }
 
-  /// Догрузка следующей страницы треков исполнителя.
-  Future<void> _loadMoreTracks() async {
-    if (_isLoadingMore || _isLoading || !_hasMoreTracks) return;
-    setState(() => _isLoadingMore = true);
-
-    try {
-      final page = await _apiService.getArtistTracksPage(
-        widget.artistName,
-        limit: _pageSize,
-        offset: _tracks.length,
-      );
-      if (mounted) {
-        setState(() {
-          // Защита от дублей, если сервер отдал пересекающуюся страницу.
-          final known = _tracks.map((t) => t.id).toSet();
-          _tracks.addAll(page.items.where((t) => !known.contains(t.id)));
-          _tracksTotal = page.total;
-          _isLoadingMore = false;
-        });
-      }
-    } catch (_) {
-      // Тихо: первая страница уже на экране, догрузка не критична.
-      if (mounted) setState(() => _isLoadingMore = false);
-    }
-  }
-
   Future<void> _playAll({bool shuffle = false}) async {
     if (shuffle && _searchQuery.isEmpty && _hasMoreTracks) {
       try {
@@ -178,7 +158,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
         }
       } catch (_) {}
     }
-    final source = _visibleTracks;
+    final source = _searchQuery.isEmpty ? _tracksController.loadedItems : _visibleTracks;
     if (source.isEmpty) return;
     final list = List<Track>.from(source);
     if (shuffle) {
@@ -245,9 +225,19 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
     final artist = _artist!;
     final avatar = artist.imageUrl ?? (_tracks.isNotEmpty ? _tracks.first.fullCoverUrl : null);
 
-    return CustomScrollView(
-      controller: _scrollController,
-      slivers: [
+    return NotificationListener<ScrollNotification>(
+      onNotification: (n) {
+        if (_searchQuery.isNotEmpty) return false;
+        return handleVirtualScrollNotification(
+          n,
+          _tracksController,
+          66.0,
+          leadingOffset: 360.0,
+        );
+      },
+      child: CustomScrollView(
+        controller: _scrollController,
+        slivers: [
         // Шапка исполнителя
         SliverToBoxAdapter(
           child: Padding(
@@ -512,7 +502,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
           ),
         ),
 
-        if (_tracks.isEmpty)
+        if (_tracksController.total == 0 && _tracks.isEmpty)
           const SliverToBoxAdapter(
             child: Padding(
               padding: EdgeInsets.all(32.0),
@@ -521,7 +511,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
               ),
             ),
           )
-        else if (_visibleTracks.isEmpty)
+        else if (_searchQuery.isNotEmpty && _visibleTracks.isEmpty)
           SliverToBoxAdapter(
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 24),
@@ -540,10 +530,49 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
               ),
             ),
           )
+        else if (_searchQuery.isEmpty)
+          ListenableBuilder(
+            listenable: _tracksController,
+            builder: (context, _) {
+              return SliverPadding(
+                padding: const EdgeInsets.only(bottom: 24),
+                sliver: SliverFixedExtentList(
+                  itemExtent: 66.0,
+                  delegate: SliverChildBuilderDelegate(
+                    (context, index) {
+                      final track = _tracksController.itemAt(index);
+                      if (track == null) return const TrackSkeleton();
+                      return TrackPlayingBuilder(
+                        currentTrack: widget.audioHandler.currentTrackNotifier,
+                        trackId: track.id,
+                        builder: (context, isPlaying) {
+                          return TrackTile(
+                            track: track,
+                            isPlaying: isPlaying,
+                            audioHandler: widget.audioHandler,
+                            onTap: () {
+                              final loaded = _tracksController.loadedItems;
+                              final queueIdx = loaded.indexWhere((t) => t.id == track.id);
+                              widget.audioHandler.playTrackList(
+                                loaded,
+                                queueIdx >= 0 ? queueIdx : 0,
+                              );
+                            },
+                          );
+                        },
+                      );
+                    },
+                    childCount: _tracksController.total,
+                  ),
+                ),
+              );
+            },
+          )
         else
           SliverPadding(
             padding: const EdgeInsets.only(bottom: 24),
-            sliver: SliverList(
+            sliver: SliverFixedExtentList(
+              itemExtent: 66.0,
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
                   final visible = _visibleTracks;
@@ -567,22 +596,8 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
               ),
             ),
           ),
-
-        // Индикатор догрузки следующей страницы
-        if (_isLoadingMore)
-          const SliverToBoxAdapter(
-            child: Padding(
-              padding: EdgeInsets.symmetric(vertical: 20),
-              child: Center(
-                child: SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(strokeWidth: 2.4, color: AppTheme.accent),
-                ),
-              ),
-            ),
-          ),
       ],
+    ),
     );
   }
 }

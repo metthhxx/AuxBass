@@ -8,10 +8,13 @@ import '../models/track.dart';
 import '../services/api_exception.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
+import '../services/paged_virtual_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/skeleton_widgets.dart';
 import '../widgets/track_playing_builder.dart';
 import '../widgets/track_tile.dart';
+import '../widgets/virtual_paged_list.dart';
 import 'album_detail_screen.dart';
 import 'playlist_detail_screen.dart';
 
@@ -34,11 +37,10 @@ class UserProfileScreen extends StatefulWidget {
 class _UserProfileScreenState extends State<UserProfileScreen> {
   final ApiService _apiService = ApiService();
   final ScrollController _scrollController = ScrollController();
+  late final PagedVirtualController<Track> _tracksController;
   SocialUser? _user;
   List<Track> _tracks = [];
   int _tracksTotal = 0;
-  int _tracksPage = 1;
-  bool _isLoadingMoreTracks = false;
   bool _hasMoreTracks = false;
   List<Playlist> _playlists = [];
   List<Album> _albums = [];
@@ -55,47 +57,27 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
   void initState() {
     super.initState();
     _user = widget.initialUser;
-    _scrollController.addListener(_onScroll);
+    _tracksController = PagedVirtualController<Track>(
+      pageSize: 50,
+      fetchPage: (offset, limit, cancelToken) async {
+        final page = (offset ~/ limit) + 1;
+        final paged = await _apiService.getUserLibraryPage(
+          widget.userId,
+          page: page,
+          perPage: limit,
+          cancelToken: cancelToken,
+        );
+        return PagedSlice(items: paged.items, total: paged.total);
+      },
+    );
     _loadAllUserData();
   }
 
   @override
   void dispose() {
-    _scrollController.removeListener(_onScroll);
+    _tracksController.dispose();
     _scrollController.dispose();
     super.dispose();
-  }
-
-  void _onScroll() {
-    if (_activeTab != 0 || !_scrollController.hasClients) return;
-    if (_scrollController.position.pixels >=
-        _scrollController.position.maxScrollExtent - 400) {
-      _loadMoreTracks();
-    }
-  }
-
-  Future<void> _loadMoreTracks() async {
-    if (_isLoadingMoreTracks || !_hasMoreTracks) return;
-    setState(() => _isLoadingMoreTracks = true);
-    try {
-      final nextPage = _tracksPage + 1;
-      final paged = await _apiService.getUserLibraryPage(
-        widget.userId,
-        page: nextPage,
-        perPage: 100,
-      );
-      if (mounted) {
-        setState(() {
-          _tracksPage = nextPage;
-          _tracksTotal = paged.total;
-          _hasMoreTracks = paged.hasMore;
-          final existing = _tracks.map((t) => t.id).toSet();
-          _tracks.addAll(paged.items.where((t) => !existing.contains(t.id)));
-        });
-      }
-    } catch (_) {} finally {
-      if (mounted) setState(() => _isLoadingMoreTracks = false);
-    }
   }
 
   Future<void> _loadAllUserData() async {
@@ -114,7 +96,7 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
       return null;
     });
     final pagedTracks = await _apiService
-        .getUserLibraryPage(widget.userId, page: 1, perPage: 100)
+        .getUserLibraryPage(widget.userId, page: 1, perPage: 50)
         .then<PagedTracks?>((t) => t)
         .catchError((_) {
       _failedSections.add('треки');
@@ -139,9 +121,9 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
     setState(() {
       _user = user ?? widget.initialUser ?? SocialUser(id: widget.userId);
       if (pagedTracks != null) {
+        _tracksController.seedInitial(pagedTracks.items, pagedTracks.total);
         _tracks = List<Track>.from(pagedTracks.items);
         _tracksTotal = pagedTracks.total;
-        _tracksPage = 1;
         _hasMoreTracks = pagedTracks.hasMore;
       }
       if (playlists != null) _playlists = playlists;
@@ -190,8 +172,9 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
         }
       } catch (_) {}
     }
-    if (_tracks.isEmpty) return;
-    final list = List<Track>.from(_tracks);
+    final loaded = _tracksController.loadedItems;
+    if (loaded.isEmpty) return;
+    final list = List<Track>.from(loaded);
     if (shuffle) list.shuffle();
     await widget.audioHandler.playTrackList(list, 0);
   }
@@ -229,9 +212,19 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
 
   Widget _buildProfileContent() {
     final user = _user!;
-    return CustomScrollView(
-      controller: _scrollController,
-      slivers: [
+    return NotificationListener<ScrollNotification>(
+      onNotification: (n) {
+        if (_activeTab != 0) return false;
+        return handleVirtualScrollNotification(
+          n,
+          _tracksController,
+          66.0,
+          leadingOffset: 300.0,
+        );
+      },
+      child: CustomScrollView(
+        controller: _scrollController,
+        slivers: [
         // Карточка пользователя
         SliverToBoxAdapter(
           child: Padding(
@@ -398,9 +391,7 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
                   children: [
                     _buildSubTab(
                       0,
-                      _tracksTotal > _tracks.length
-                          ? 'Треки (${_tracks.length}/$_tracksTotal)'
-                          : 'Треки (${_tracks.length})',
+                      'Треки (${_tracksController.total > 0 ? _tracksController.total : _tracksTotal})',
                     ),
                     const SizedBox(width: 8),
                     _buildSubTab(1, 'Плейлисты (${_playlists.length})'),
@@ -462,42 +453,42 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
               ),
             )
           else
-            SliverPadding(
-              padding: const EdgeInsets.only(bottom: 24),
-              sliver: SliverList(
-                delegate: SliverChildBuilderDelegate(
-                  (context, index) {
-                    if (index >= _tracks.length) {
-                      return const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 16),
-                        child: Center(
-                          child: SizedBox(
-                            width: 22,
-                            height: 22,
-                            child: CircularProgressIndicator(strokeWidth: 2, color: AppTheme.accent),
-                          ),
-                        ),
-                      );
-                    }
-                    final track = _tracks[index];
-                    return TrackPlayingBuilder(
-                      currentTrack: widget.audioHandler.currentTrackNotifier,
-                      trackId: track.id,
-                      builder: (context, isPlaying) {
-                        return TrackTile(
-                          track: track,
-                          isPlaying: isPlaying,
-                          audioHandler: widget.audioHandler,
-                          onTap: () {
-                            widget.audioHandler.playTrackList(_tracks, index);
+            ListenableBuilder(
+              listenable: _tracksController,
+              builder: (context, _) {
+                return SliverPadding(
+                  padding: const EdgeInsets.only(bottom: 24),
+                  sliver: SliverFixedExtentList(
+                    itemExtent: 66.0,
+                    delegate: SliverChildBuilderDelegate(
+                      (context, index) {
+                        final track = _tracksController.itemAt(index);
+                        if (track == null) return const TrackSkeleton();
+                        return TrackPlayingBuilder(
+                          currentTrack: widget.audioHandler.currentTrackNotifier,
+                          trackId: track.id,
+                          builder: (context, isPlaying) {
+                            return TrackTile(
+                              track: track,
+                              isPlaying: isPlaying,
+                              audioHandler: widget.audioHandler,
+                              onTap: () {
+                                final loaded = _tracksController.loadedItems;
+                                final queueIdx = loaded.indexWhere((t) => t.id == track.id);
+                                widget.audioHandler.playTrackList(
+                                  loaded,
+                                  queueIdx >= 0 ? queueIdx : 0,
+                                );
+                              },
+                            );
                           },
                         );
                       },
-                    );
-                  },
-                  childCount: _tracks.length + (_isLoadingMoreTracks ? 1 : 0),
-                ),
-              ),
+                      childCount: _tracksController.total,
+                    ),
+                  ),
+                );
+              },
             ),
         ] else if (_activeTab == 1) ...[
           if (_playlists.isEmpty)
@@ -660,6 +651,7 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
             ),
         ],
       ],
+    ),
     );
   }
 

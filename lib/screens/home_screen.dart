@@ -20,13 +20,16 @@ import '../services/audio_player_handler.dart';
 import '../services/auth_service.dart';
 import '../services/deep_link_service.dart';
 import '../services/nav_state_service.dart';
+import '../services/paged_virtual_controller.dart';
 import '../services/update_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/offline_banner.dart';
+import '../widgets/skeleton_widgets.dart';
 import '../widgets/track_action_sheet.dart';
 import '../widgets/track_playing_builder.dart';
 import '../widgets/track_tile.dart';
+import '../widgets/virtual_paged_list.dart';
 import 'album_detail_screen.dart';
 import 'artist_detail_screen.dart';
 import 'login_screen.dart';
@@ -96,8 +99,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // Серверный поиск по всем 4800+ трекам сайта
   List<Track> _serverSearchResults = [];
-  bool _isSearchingServer = false;
-  int _serverSearchTotal = 0;
   int _serverSearchPage = 1;
   bool _isLoadingMoreServerSearch = false;
   bool _hasMoreServerSearch = false;
@@ -107,8 +108,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // Серверный поиск по всей библиотеке пользователя («Мои треки»)
   List<Track> _localSearchResults = [];
-  bool _isSearchingLocal = false;
-  int _localSearchTotal = 0;
   int _localSearchPage = 1;
   bool _isLoadingMoreLocalSearch = false;
   bool _hasMoreLocalSearch = false;
@@ -127,12 +126,11 @@ class _HomeScreenState extends State<HomeScreen> {
   String _librarySearchQuery = '';
   final TextEditingController _librarySearchController = TextEditingController();
   Timer? _librarySearchDebounce;
-  List<Track> _librarySearchResults = [];
-  bool _isSearchingLibrary = false;
+  final List<Track> _librarySearchResults = [];
   int _librarySearchPage = 1;
   bool _isLoadingMoreLibrarySearch = false;
   bool _hasMoreLibrarySearch = false;
-  String _lastLibraryQuery = '';
+  final String _lastLibraryQuery = '';
 
   String _favoritesSearchQuery = '';
   final TextEditingController _favoritesSearchController = TextEditingController();
@@ -150,31 +148,27 @@ class _HomeScreenState extends State<HomeScreen> {
   Timer? _kentySearchDebounce;
 
   // --- 2. Альбомы и Артисты ---
-  List<Album> _libraryAlbums = [];
-  List<Album> _globalAlbums = [];
+  final List<Album> _libraryAlbums = [];
+  final List<Album> _globalAlbums = [];
   int _libraryAlbumsTotal = 0;
   int _globalAlbumsTotal = 0;
   int _albumsScopeIndex = 0; // 0 - В медиатеке, 1 - Все на сайте
-  bool _isLoadingAlbums = false;
   bool _isLoadingMoreAlbums = false;
   final ScrollController _albumsScrollController = ScrollController();
-  List<Album> _albumsSearchResults = [];
+  final List<Album> _albumsSearchResults = [];
   int _albumsSearchTotal = 0;
-  bool _isSearchingAlbums = false;
   bool _isLoadingMoreAlbumsSearch = false;
 
-  List<Artist> _libraryArtists = [];
-  List<Artist> _globalArtists = [];
+  final List<Artist> _libraryArtists = [];
+  final List<Artist> _globalArtists = [];
   int _artistsScopeIndex = 0; // 0 - В медиатеке, 1 - Все на сайте
-  bool _isLoadingArtists = false;
   // Ленивая пагинация артистов: сервер отдаёт total, поэтому грузим по страницам
   int _libraryArtistsTotal = 0;
   int _globalArtistsTotal = 0;
   bool _isLoadingMoreArtists = false;
   final ScrollController _artistsScrollController = ScrollController();
-  List<Artist> _artistsSearchResults = [];
+  final List<Artist> _artistsSearchResults = [];
   int _artistsSearchTotal = 0;
-  bool _isSearchingArtists = false;
   bool _isLoadingMoreArtistsSearch = false;
 
   // --- 7. Жанры, теги и рекомендации ---
@@ -185,6 +179,14 @@ class _HomeScreenState extends State<HomeScreen> {
   List<Track> _popularTracks = [];
   List<Track> _recentTracks = [];
 
+  // Виртуальные контроллеры с разреженным кэшем, отменой запросов и выгрузкой из RAM
+  late final PagedVirtualController<Track> _libraryVirtual;
+  late final PagedVirtualController<Track> _globalVirtual;
+  late final PagedVirtualController<Track> _localSearchVirtual;
+  late final PagedVirtualController<Track> _serverSearchVirtual;
+  late final PagedVirtualController<Album> _albumsVirtual;
+  late final PagedVirtualController<Artist> _artistsVirtual;
+
   /// Подписка на внешние ссылки (deep links).
   StreamSubscription<DeepLinkTarget>? _deepLinkSub;
 
@@ -192,6 +194,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _pageController = PageController(initialPage: _currentNavIndex);
+    _initVirtualControllers();
     _globalScrollController.addListener(_onGlobalScroll);
     _serverSearchScrollController.addListener(_onServerSearchScroll);
     _localSearchScrollController.addListener(_onLocalSearchScroll);
@@ -206,6 +209,109 @@ class _HomeScreenState extends State<HomeScreen> {
       _checkForUpdates(manual: false);
       _checkNotificationPermissionStatus();
     });
+  }
+
+  void _initVirtualControllers() {
+    _libraryVirtual = PagedVirtualController<Track>(
+      pageSize: 50,
+      fetchPage: (offset, limit, cancelToken) async {
+        final page = (offset ~/ limit) + 1;
+        final paged = await _apiService.getLibraryTracksPage(
+          page: page,
+          perPage: limit,
+          search: _librarySearchQuery.isEmpty ? null : _librarySearchQuery,
+          cancelToken: cancelToken,
+        );
+        return PagedSlice(items: paged.items, total: paged.total);
+      },
+    );
+
+    _globalVirtual = PagedVirtualController<Track>(
+      pageSize: 50,
+      fetchPage: (offset, limit, cancelToken) async {
+        final page = (offset ~/ limit) + 1;
+        final paged = await _apiService.getGlobalTracksPage(
+          page: page,
+          perPage: limit,
+          cancelToken: cancelToken,
+        );
+        return PagedSlice(items: paged.items, total: paged.total);
+      },
+    );
+
+    _localSearchVirtual = PagedVirtualController<Track>(
+      pageSize: 50,
+      fetchPage: (offset, limit, cancelToken) async {
+        final q = _searchQuery.trim();
+        if (q.isEmpty) return const PagedSlice(items: [], total: 0);
+        try {
+          final page = (offset ~/ limit) + 1;
+          final paged = await _apiService.getLibraryTracksPage(
+            page: page,
+            perPage: limit,
+            search: q,
+            cancelToken: cancelToken,
+          );
+          if (offset == 0) _saveRecentSearch(q);
+          return PagedSlice(items: paged.items, total: paged.total);
+        } catch (e) {
+          if (offset == 0) {
+            final byId = <int, Track>{};
+            for (final t in [..._allTracks, ..._likedTracks, ..._historyTracks]) {
+              byId.putIfAbsent(t.id, () => t);
+            }
+            final fallback = _filterList(byId.values.toList(), q);
+            return PagedSlice(items: fallback, total: fallback.length);
+          }
+          rethrow;
+        }
+      },
+    );
+
+    _serverSearchVirtual = PagedVirtualController<Track>(
+      pageSize: 50,
+      fetchPage: (offset, limit, cancelToken) async {
+        final q = _searchQuery.trim();
+        if (q.isEmpty) return const PagedSlice(items: [], total: 0);
+        final page = (offset ~/ limit) + 1;
+        final paged = await _apiService.searchGlobalTracks(
+          q,
+          page: page,
+          perPage: limit,
+          cancelToken: cancelToken,
+        );
+        if (offset == 0) _saveRecentSearch(q);
+        return PagedSlice(items: paged.items, total: paged.total);
+      },
+    );
+
+    _albumsVirtual = PagedVirtualController<Album>(
+      pageSize: 50,
+      fetchPage: (offset, limit, cancelToken) async {
+        final paged = await _apiService.getAlbumsPage(
+          scope: _albumsScopeIndex == 1 ? 'global' : 'library',
+          limit: limit,
+          offset: offset,
+          search: _librarySearchQuery.isEmpty ? null : _librarySearchQuery,
+          cancelToken: cancelToken,
+        );
+        return PagedSlice(items: paged.items, total: paged.total);
+      },
+    );
+
+    _artistsVirtual = PagedVirtualController<Artist>(
+      pageSize: 50,
+      fetchPage: (offset, limit, cancelToken) async {
+        final paged = await _apiService.getArtistsPage(
+          scope: _artistsScopeIndex == 1 ? 'global' : 'library',
+          limit: limit,
+          offset: offset,
+          search: _librarySearchQuery.isEmpty ? null : _librarySearchQuery,
+          cancelToken: cancelToken,
+        );
+        return PagedSlice(items: paged.items, total: paged.total);
+      },
+    );
   }
 
   // --- Deep links (C1/C2) ---------------------------------------------------
@@ -438,6 +544,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _libraryVirtual.dispose();
+    _globalVirtual.dispose();
+    _localSearchVirtual.dispose();
+    _serverSearchVirtual.dispose();
+    _albumsVirtual.dispose();
+    _artistsVirtual.dispose();
     _deepLinkSub?.cancel();
     _searchDebounce?.cancel();
     _librarySearchDebounce?.cancel();
@@ -472,9 +584,9 @@ class _HomeScreenState extends State<HomeScreen> {
       // выкачивало все 1000+ треков сразу, что било по трафику и памяти.
       // Плейлисты — второстепенный блок: их сбой не должен ронять весь главный экран.
       final results = await Future.wait([
-        _apiService.getLibraryTracksPage(page: 1, perPage: 100),
+        _apiService.getLibraryTracksPage(page: 1, perPage: 50),
         _apiService.getHistoryTracks(forceRefresh: forceRefresh),
-        _apiService.getGlobalTracksPage(page: 1, perPage: 100),
+        _apiService.getGlobalTracksPage(page: 1, perPage: 50),
         _apiService
             .getPlaylists(forceRefresh: forceRefresh)
             .catchError((_) => <Playlist>[]),
@@ -487,6 +599,10 @@ class _HomeScreenState extends State<HomeScreen> {
       final firstLiked = results[5] as PagedTracks;
 
       if (mounted) {
+        if (_librarySearchQuery.isEmpty) {
+          _libraryVirtual.seedInitial(firstLib.items, firstLib.total);
+        }
+        _globalVirtual.seedInitial(firstGlobal.items, firstGlobal.total);
         setState(() {
           _allTracks = List.from(firstLib.items);
           _totalLibraryTracks = firstLib.total;
@@ -586,26 +702,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // --- Альбомы и Артисты ---
   Future<void> _loadAlbums() async {
-    setState(() => _isLoadingAlbums = true);
-    try {
-      final results = await Future.wait([
-        _apiService.getAlbumsPage(scope: 'library', limit: 50, offset: 0),
-        _apiService.getAlbumsPage(scope: 'global', limit: 50, offset: 0),
-      ]);
-      final libPage = results[0];
-      final globPage = results[1];
-      if (mounted) {
-        setState(() {
-          _libraryAlbums = List<Album>.from(libPage.items);
-          _libraryAlbumsTotal = libPage.total;
-          _globalAlbums = List<Album>.from(globPage.items);
-          _globalAlbumsTotal = globPage.total;
-          _isLoadingAlbums = false;
-        });
-      }
-    } catch (_) {
-      if (mounted) setState(() => _isLoadingAlbums = false);
-    }
+    await _albumsVirtual.loadInitial(force: true);
   }
 
   void _onAlbumsScroll() {
@@ -677,42 +774,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _performAlbumsSearch(String query) async {
-    if (query.isEmpty) {
-      setState(() {
-        _albumsSearchResults = [];
-        _albumsSearchTotal = 0;
-        _isSearchingAlbums = false;
-      });
-      return;
-    }
-    setState(() => _isSearchingAlbums = true);
-    try {
-      final page = await _apiService.getAlbumsPage(
-        scope: _albumsScopeIndex == 1 ? 'global' : 'library',
-        limit: 50,
-        offset: 0,
-        search: query,
-      );
-      if (mounted && _librarySearchQuery == query) {
-        setState(() {
-          _albumsSearchResults = List<Album>.from(page.items);
-          _albumsSearchTotal = page.total;
-          _isSearchingAlbums = false;
-        });
-      }
-    } catch (_) {
-      if (mounted && _librarySearchQuery == query) {
-        final fallback = _filterAlbums(
-          _albumsScopeIndex == 0 ? _libraryAlbums : _globalAlbums,
-          query,
-        );
-        setState(() {
-          _albumsSearchResults = fallback;
-          _albumsSearchTotal = fallback.length;
-          _isSearchingAlbums = false;
-        });
-      }
-    }
+    await _albumsVirtual.reset();
   }
 
   /// Первая страница артистов обоих каталогов.
@@ -721,27 +783,7 @@ class _HomeScreenState extends State<HomeScreen> {
   /// обрывался — из-за этого «карточки артистов прогружаются не полностью».
   /// Теперь берём первую страницу, а остальное догружаем при прокрутке.
   Future<void> _loadArtists() async {
-    setState(() => _isLoadingArtists = true);
-    try {
-      final results = await Future.wait([
-        _apiService.getArtistsPage(scope: 'library', limit: 100, offset: 0),
-        _apiService.getArtistsPage(scope: 'global', limit: 100, offset: 0),
-      ]);
-      final libPage = results[0];
-      final globPage = results[1];
-      if (mounted) {
-        setState(() {
-          _libraryArtists = List<Artist>.from(libPage.items);
-          _libraryArtistsTotal = libPage.total;
-          _globalArtists = List<Artist>.from(globPage.items);
-          _globalArtistsTotal = globPage.total;
-          _isLoadingArtists = false;
-        });
-      }
-    } catch (e) {
-      debugPrint('[HomeScreen] Не удалось загрузить артистов: $e');
-      if (mounted) setState(() => _isLoadingArtists = false);
-    }
+    await _artistsVirtual.loadInitial(force: true);
   }
 
   void _onArtistsScroll() {
@@ -813,42 +855,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _performArtistsSearch(String query) async {
-    if (query.isEmpty) {
-      setState(() {
-        _artistsSearchResults = [];
-        _artistsSearchTotal = 0;
-        _isSearchingArtists = false;
-      });
-      return;
-    }
-    setState(() => _isSearchingArtists = true);
-    try {
-      final page = await _apiService.getArtistsPage(
-        scope: _artistsScopeIndex == 1 ? 'global' : 'library',
-        limit: 100,
-        offset: 0,
-        search: query,
-      );
-      if (mounted && _librarySearchQuery == query) {
-        setState(() {
-          _artistsSearchResults = List<Artist>.from(page.items);
-          _artistsSearchTotal = page.total;
-          _isSearchingArtists = false;
-        });
-      }
-    } catch (_) {
-      if (mounted && _librarySearchQuery == query) {
-        final fallback = _filterArtists(
-          _artistsScopeIndex == 0 ? _libraryArtists : _globalArtists,
-          query,
-        );
-        setState(() {
-          _artistsSearchResults = fallback;
-          _artistsSearchTotal = fallback.length;
-          _isSearchingArtists = false;
-        });
-      }
-    }
+    await _artistsVirtual.reset();
   }
 
   // --- Теги, история поиска и рекомендации ---
@@ -979,44 +986,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _performLibraryTracksSearch(String query) async {
-    if (query.isEmpty) {
-      setState(() {
-        _librarySearchResults = [];
-        _librarySearchPage = 1;
-        _hasMoreLibrarySearch = false;
-        _isSearchingLibrary = false;
-      });
-      return;
-    }
-    _lastLibraryQuery = query;
-    setState(() {
-      _isSearchingLibrary = true;
-      _librarySearchPage = 1;
-    });
-    try {
-      final paged = await _apiService.getLibraryTracksPage(
-        page: 1,
-        perPage: 100,
-        search: query,
-      );
-      if (mounted && _lastLibraryQuery == query) {
-        setState(() {
-          _librarySearchResults = List<Track>.from(paged.items);
-          _librarySearchPage = 1;
-          _hasMoreLibrarySearch = paged.hasMore;
-          _isSearchingLibrary = false;
-        });
-      }
-    } catch (_) {
-      if (mounted && _lastLibraryQuery == query) {
-        final fallback = _filterList(_allTracks, query);
-        setState(() {
-          _librarySearchResults = fallback;
-          _hasMoreLibrarySearch = false;
-          _isSearchingLibrary = false;
-        });
-      }
-    }
+    await _libraryVirtual.reset();
   }
 
   Future<void> _ensureAllLikedLoaded() async {
@@ -1071,20 +1041,6 @@ class _HomeScreenState extends State<HomeScreen> {
     if (query.isEmpty) return list;
     final q = query.toLowerCase();
     return list.where((t) => t.title.toLowerCase().contains(q) || t.artist.toLowerCase().contains(q)).toList();
-  }
-
-  List<Album> _filterAlbums(List<Album> list, String query) {
-    if (query.isEmpty) return list;
-    final q = query.toLowerCase();
-    return list
-        .where((a) => a.title.toLowerCase().contains(q) || a.artist.toLowerCase().contains(q))
-        .toList();
-  }
-
-  List<Artist> _filterArtists(List<Artist> list, String query) {
-    if (query.isEmpty) return list;
-    final q = query.toLowerCase();
-    return list.where((a) => a.name.toLowerCase().contains(q)).toList();
   }
 
   /// Компактное поле поиска внутри раздела (Библиотека, Любимые).
@@ -1218,7 +1174,6 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted && _lastServerQuery == _searchQuery) {
         setState(() {
           _serverSearchPage = nextPage;
-          _serverSearchTotal = paged.total;
           _hasMoreServerSearch = paged.hasMore;
           final existingIds = _serverSearchResults.map((t) => t.id).toSet();
           final newItems = paged.items.where((t) => !existingIds.contains(t.id)).toList();
@@ -1253,7 +1208,6 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted && _lastLocalQuery == _searchQuery) {
         setState(() {
           _localSearchPage = nextPage;
-          _localSearchTotal = paged.total;
           _hasMoreLocalSearch = paged.hasMore;
           final existingIds = _localSearchResults.map((t) => t.id).toSet();
           _localSearchResults.addAll(paged.items.where((t) => !existingIds.contains(t.id)));
@@ -1268,95 +1222,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// Серверный поиск по всей библиотеке пользователя («Мои треки») с оффлайн-fallback
   Future<void> _performLocalServerSearch(String query) async {
-    if (query.trim().isEmpty) {
-      setState(() {
-        _localSearchResults = [];
-        _localSearchTotal = 0;
-        _localSearchPage = 1;
-        _hasMoreLocalSearch = false;
-        _isSearchingLocal = false;
-      });
-      return;
-    }
-    _lastLocalQuery = query;
-    setState(() {
-      _isSearchingLocal = true;
-      _localSearchPage = 1;
-    });
-    try {
-      final paged = await _apiService.getLibraryTracksPage(
-        page: 1,
-        perPage: 100,
-        search: query,
-      );
-      if (mounted && _lastLocalQuery == query) {
-        _saveRecentSearch(query);
-        setState(() {
-          _localSearchResults = paged.items;
-          _localSearchTotal = paged.total;
-          _localSearchPage = 1;
-          _hasMoreLocalSearch = paged.hasMore;
-          _isSearchingLocal = false;
-        });
-      }
-    } catch (_) {
-      if (mounted && _lastLocalQuery == query) {
-        final byId = <int, Track>{};
-        for (final t in [..._allTracks, ..._likedTracks, ..._historyTracks]) {
-          byId.putIfAbsent(t.id, () => t);
-        }
-        final fallback = _filterList(byId.values.toList(), query);
-        setState(() {
-          _localSearchResults = fallback;
-          _localSearchTotal = fallback.length;
-          _hasMoreLocalSearch = false;
-          _isSearchingLocal = false;
-        });
-      }
-    }
+    _lastLocalQuery = query.trim();
+    await _localSearchVirtual.reset();
   }
 
   /// Поиск по всем 4800+ трекам на сервере
   Future<void> _performServerSearch(String query) async {
-    if (query.trim().isEmpty) {
-      setState(() {
-        _serverSearchResults = [];
-        _serverSearchTotal = 0;
-        _serverSearchPage = 1;
-        _hasMoreServerSearch = false;
-        _isSearchingServer = false;
-      });
-      return;
-    }
-    _lastServerQuery = query;
-
-    setState(() {
-      _isSearchingServer = true;
-      _serverSearchPage = 1;
-    });
-
-    try {
-      final paged = await _apiService.searchGlobalTracks(query, page: 1, perPage: 100);
-      if (mounted && _lastServerQuery == query) {
-        _saveRecentSearch(query);
-        setState(() {
-          _serverSearchResults = paged.items;
-          _serverSearchTotal = paged.total;
-          _serverSearchPage = 1;
-          _hasMoreServerSearch = paged.hasMore;
-          _isSearchingServer = false;
-        });
-      }
-    } catch (_) {
-      if (mounted && _lastServerQuery == query) {
-        setState(() {
-          _serverSearchResults = [];
-          _serverSearchTotal = 0;
-          _hasMoreServerSearch = false;
-          _isSearchingServer = false;
-        });
-      }
-    }
+    _lastServerQuery = query.trim();
+    await _serverSearchVirtual.reset();
   }
 
   Widget _buildUserAvatar({
@@ -2145,14 +2018,14 @@ class _HomeScreenState extends State<HomeScreen> {
                     setState(() {
                       _searchQuery = '';
                       _serverSearchResults = [];
-                      _serverSearchTotal = 0;
                       _serverSearchPage = 1;
                       _hasMoreServerSearch = false;
                       _localSearchResults = [];
-                      _localSearchTotal = 0;
                       _localSearchPage = 1;
                       _hasMoreLocalSearch = false;
                     });
+                    _serverSearchVirtual.reset();
+                    _localSearchVirtual.reset();
                   },
                 ),
             ],
@@ -2346,80 +2219,59 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
-    if (_isSearchingLocal) {
-      return const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
+    return ListenableBuilder(
+      listenable: _localSearchVirtual,
+      builder: (context, _) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            CircularProgressIndicator(valueColor: AlwaysStoppedAnimation(AppTheme.accent)),
-            SizedBox(height: 16),
-            Text('Ищем в вашей библиотеке...', style: TextStyle(color: AppTheme.textSecondary)),
-          ],
-        ),
-      );
-    }
-
-    if (_localSearchResults.isEmpty) {
-      return Center(
-        child: Text('В вашей библиотеке ничего не найдено по запросу «$_searchQuery»',
-            style: const TextStyle(color: AppTheme.textMuted)),
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 4.0),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'Найдено треков: $_localSearchTotal (${_localSearchResults.length} загружено)',
-                style: const TextStyle(fontSize: 13, color: AppTheme.textMuted),
-              ),
-              TextButton.icon(
-                onPressed: () => _startLibraryShuffle(search: _searchQuery),
-                icon: const Icon(Icons.shuffle_rounded, size: 16, color: AppTheme.accentLight),
-                label: const Text('Микс', style: TextStyle(color: AppTheme.accentLight, fontSize: 12)),
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: ListView.builder(
-            key: const PageStorageKey<String>('home_local_search_scroll'),
-            controller: _localSearchScrollController,
-            itemExtent: 66.0,
-            itemCount: _localSearchResults.length + (_isLoadingMoreLocalSearch ? 1 : 0),
-            itemBuilder: (context, i) {
-              if (i == _localSearchResults.length) {
-                return const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(16.0),
-                    child: SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation(AppTheme.accent)),
+            if (_localSearchVirtual.total > 0)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 4.0),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'Найдено треков: ${_localSearchVirtual.total}',
+                      style: const TextStyle(fontSize: 13, color: AppTheme.textMuted),
                     ),
-                  ),
-                );
-              }
-              final track = _localSearchResults[i];
-              return TrackPlayingBuilder(
-                currentTrack: widget.audioHandler.currentTrackNotifier,
-                trackId: track.id,
-                builder: (context, isPlaying) => TrackTile(
-                  track: track,
-                  isPlaying: isPlaying,
-                  audioHandler: widget.audioHandler,
-                  onTap: () => widget.audioHandler.playTrackList(_localSearchResults, i),
+                    TextButton.icon(
+                      onPressed: () => _startLibraryShuffle(search: _searchQuery),
+                      icon: const Icon(Icons.shuffle_rounded, size: 16, color: AppTheme.accentLight),
+                      label: const Text('Микс', style: TextStyle(color: AppTheme.accentLight, fontSize: 12)),
+                    ),
+                  ],
                 ),
-              );
-            },
-          ),
-        ),
-      ],
+              ),
+            Expanded(
+              child: VirtualPagedListView<Track>(
+                controller: _localSearchVirtual,
+                storageKey: const PageStorageKey<String>('home_local_search_scroll'),
+                scrollController: _localSearchScrollController,
+                itemExtent: 66.0,
+                emptyText: 'В вашей библиотеке ничего не найдено по запросу «$_searchQuery»',
+                skeletonBuilder: (_) => const TrackSkeleton(),
+                itemBuilder: (context, track, i) {
+                  return TrackPlayingBuilder(
+                    currentTrack: widget.audioHandler.currentTrackNotifier,
+                    trackId: track.id,
+                    builder: (context, isPlaying) => TrackTile(
+                      track: track,
+                      isPlaying: isPlaying,
+                      audioHandler: widget.audioHandler,
+                      onTap: () {
+                        final loaded = _localSearchVirtual.loadedItems;
+                        final idx = loaded.indexWhere((t) => t.id == track.id);
+                        widget.audioHandler.playTrackList(loaded, idx >= 0 ? idx : 0);
+                      },
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -2427,10 +2279,17 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildServerSearchBody() {
     // 1. Если поисковый запрос пустой: показываем кнопку Шафла по сайту, популярное, новинки и каталог
     if (_searchQuery.isEmpty) {
-      return CustomScrollView(
-        key: const PageStorageKey<String>('home_global_scroll'),
-        controller: _globalScrollController,
-        slivers: [
+      return NotificationListener<ScrollNotification>(
+        onNotification: (n) => handleVirtualScrollNotification(
+          n,
+          _globalVirtual,
+          66.0,
+          leadingOffset: 540.0,
+        ),
+        child: CustomScrollView(
+          key: const PageStorageKey<String>('home_global_scroll'),
+          controller: _globalScrollController,
+          slivers: [
           SliverToBoxAdapter(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
@@ -2555,126 +2414,99 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
           ),
-          SliverFixedExtentList(
-            itemExtent: 66.0,
-            delegate: SliverChildBuilderDelegate(
-              (context, i) {
-                final track = _globalTracks[i];
-                return TrackPlayingBuilder(
-                  currentTrack: widget.audioHandler.currentTrackNotifier,
-                  trackId: track.id,
-                  builder: (context, isPlaying) {
-                    return TrackTile(
-                      track: track,
-                      isPlaying: isPlaying,
-                      audioHandler: widget.audioHandler,
-                      onTap: () {
-                        widget.audioHandler.playTrackList(_globalTracks, i);
+          ListenableBuilder(
+            listenable: _globalVirtual,
+            builder: (context, _) {
+              return SliverFixedExtentList(
+                itemExtent: 66.0,
+                delegate: SliverChildBuilderDelegate(
+                  (context, i) {
+                    final track = _globalVirtual.itemAt(i);
+                    if (track == null) return const TrackSkeleton();
+                    return TrackPlayingBuilder(
+                      currentTrack: widget.audioHandler.currentTrackNotifier,
+                      trackId: track.id,
+                      builder: (context, isPlaying) {
+                        return TrackTile(
+                          track: track,
+                          isPlaying: isPlaying,
+                          audioHandler: widget.audioHandler,
+                          onTap: () {
+                            final loaded = _globalVirtual.loadedItems;
+                            final idx = loaded.indexWhere((t) => t.id == track.id);
+                            widget.audioHandler.playTrackList(loaded, idx >= 0 ? idx : 0);
+                          },
+                        );
                       },
                     );
                   },
-                );
-              },
-              childCount: _globalTracks.length,
-            ),
-          ),
-          if (_isLoadingMoreGlobal)
-            const SliverToBoxAdapter(
-              child: Padding(
-                padding: EdgeInsets.symmetric(vertical: 24.0),
-                child: Center(
-                  child: SizedBox(
-                    width: 24,
-                    height: 24,
-                    child: CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation(AppTheme.accent)),
-                  ),
-                ),
-              ),
-            ),
-        ],
-      );
-    }
-
-    // 2. Идет поиск на сервере
-    if (_isSearchingServer) {
-      return const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            CircularProgressIndicator(valueColor: AlwaysStoppedAnimation(AppTheme.accent)),
-            SizedBox(height: 16),
-            Text('Ищем среди 4800+ треков на сервере...', style: TextStyle(color: AppTheme.textSecondary)),
-          ],
-        ),
-      );
-    }
-
-    // 3. Ничего не найдено
-    if (_serverSearchResults.isEmpty) {
-      return Center(
-        child: Text(
-          'По запросу «$_searchQuery» на сайте ничего не найдено',
-          style: const TextStyle(color: AppTheme.textMuted),
-        ),
-      );
-    }
-
-    // 4. Результаты найдены
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 4.0),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text('Найдено треков: $_serverSearchTotal (${_serverSearchResults.length} загружено)',
-                  style: const TextStyle(fontSize: 13, color: AppTheme.textMuted)),
-              TextButton.icon(
-                onPressed: () {
-                  final list = List<Track>.from(_serverSearchResults)..shuffle();
-                  widget.audioHandler.playTrackList(list, 0);
-                },
-                icon: const Icon(Icons.shuffle_rounded, size: 16, color: AppTheme.accentLight),
-                label: const Text('Микс', style: TextStyle(color: AppTheme.accentLight, fontSize: 12)),
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: ListView.builder(
-            key: const PageStorageKey<String>('home_server_search_scroll'),
-            controller: _serverSearchScrollController,
-            itemExtent: 66.0,
-            itemCount: _serverSearchResults.length + (_isLoadingMoreServerSearch ? 1 : 0),
-            itemBuilder: (context, i) {
-              if (i == _serverSearchResults.length) {
-                return const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(16.0),
-                    child: SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation(AppTheme.accent)),
-                    ),
-                  ),
-                );
-              }
-              final track = _serverSearchResults[i];
-              return TrackPlayingBuilder(
-                currentTrack: widget.audioHandler.currentTrackNotifier,
-                trackId: track.id,
-                builder: (context, isPlaying) => TrackTile(
-                  track: track,
-                  isPlaying: isPlaying,
-                  audioHandler: widget.audioHandler,
-                  onTap: () => widget.audioHandler.playTrackList(_serverSearchResults, i),
+                  childCount: _globalVirtual.total,
                 ),
               );
             },
           ),
-        ),
-      ],
+        ],
+      ),
+      );
+    }
+
+    // 2. Результаты серверного поиска
+    return ListenableBuilder(
+      listenable: _serverSearchVirtual,
+      builder: (context, _) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (_serverSearchVirtual.total > 0)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 4.0),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'Найдено треков: ${_serverSearchVirtual.total}',
+                      style: const TextStyle(fontSize: 13, color: AppTheme.textMuted),
+                    ),
+                    TextButton.icon(
+                      onPressed: () {
+                        final list = List<Track>.from(_serverSearchVirtual.loadedItems)..shuffle();
+                        if (list.isNotEmpty) widget.audioHandler.playTrackList(list, 0);
+                      },
+                      icon: const Icon(Icons.shuffle_rounded, size: 16, color: AppTheme.accentLight),
+                      label: const Text('Микс', style: TextStyle(color: AppTheme.accentLight, fontSize: 12)),
+                    ),
+                  ],
+                ),
+              ),
+            Expanded(
+              child: VirtualPagedListView<Track>(
+                controller: _serverSearchVirtual,
+                storageKey: const PageStorageKey<String>('home_server_search_scroll'),
+                scrollController: _serverSearchScrollController,
+                itemExtent: 66.0,
+                emptyText: 'По запросу «$_searchQuery» на сайте ничего не найдено',
+                skeletonBuilder: (_) => const TrackSkeleton(),
+                itemBuilder: (context, track, i) {
+                  return TrackPlayingBuilder(
+                    currentTrack: widget.audioHandler.currentTrackNotifier,
+                    trackId: track.id,
+                    builder: (context, isPlaying) => TrackTile(
+                      track: track,
+                      isPlaying: isPlaying,
+                      audioHandler: widget.audioHandler,
+                      onTap: () {
+                        final loaded = _serverSearchVirtual.loadedItems;
+                        final idx = loaded.indexWhere((t) => t.id == track.id);
+                        widget.audioHandler.playTrackList(loaded, idx >= 0 ? idx : 0);
+                      },
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -2853,15 +2685,31 @@ class _HomeScreenState extends State<HomeScreen> {
         // Контент подкатегории
         Expanded(
           child: _libraryFilterIndex == 0
-              ? (_isSearchingLibrary
-                  ? const Center(child: CircularProgressIndicator(valueColor: AlwaysStoppedAnimation(AppTheme.accent)))
-                  : _buildLibraryTracksList(
-                      _librarySearchQuery.isEmpty ? _allTracks : _librarySearchResults,
-                      _librarySearchQuery.isEmpty
-                          ? 'В библиотеке пока нет треков'
-                          : 'Ничего не найдено по запросу «$_librarySearchQuery»',
-                      lazy: true,
-                    ))
+              ? VirtualPagedListView<Track>(
+                  controller: _libraryVirtual,
+                  scrollController: _libraryScrollController,
+                  itemExtent: 66.0,
+                  emptyText: _librarySearchQuery.isEmpty
+                      ? 'В библиотеке пока нет треков'
+                      : 'Ничего не найдено по запросу «$_librarySearchQuery»',
+                  skeletonBuilder: (_) => const TrackSkeleton(),
+                  itemBuilder: (context, track, i) {
+                    return TrackPlayingBuilder(
+                      currentTrack: widget.audioHandler.currentTrackNotifier,
+                      trackId: track.id,
+                      builder: (context, isPlaying) => TrackTile(
+                        track: track,
+                        isPlaying: isPlaying,
+                        audioHandler: widget.audioHandler,
+                        onTap: () {
+                          final loaded = _libraryVirtual.loadedItems;
+                          final idx = loaded.indexWhere((t) => t.id == track.id);
+                          widget.audioHandler.playTrackList(loaded, idx >= 0 ? idx : 0);
+                        },
+                      ),
+                    );
+                  },
+                )
               : _libraryFilterIndex == 1
                   ? _buildPlaylistsView()
                   : _libraryFilterIndex == 2
@@ -2881,419 +2729,271 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// Вкладка Альбомы (В медиатеке / На сайте)
   Widget _buildAlbumsView() {
-    final bool isSearch = _librarySearchQuery.isNotEmpty;
-    final albums = isSearch
-        ? _albumsSearchResults
-        : (_albumsScopeIndex == 0 ? _libraryAlbums : _globalAlbums);
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 4.0),
-          child: Row(
-            children: [
-              _buildCategoryChip(
-                label: _libraryAlbumsTotal > _libraryAlbums.length
-                    ? 'В медиатеке (${_libraryAlbums.length}/$_libraryAlbumsTotal)'
-                    : 'В медиатеке (${_libraryAlbums.length})',
-                isSelected: _albumsScopeIndex == 0,
-                onSelected: () {
-                  _setAlbumsScope(0);
-                  if (_libraryAlbums.isEmpty) _loadAlbums();
-                  if (isSearch) _performAlbumsSearch(_librarySearchQuery);
-                },
+    return ListenableBuilder(
+      listenable: _albumsVirtual,
+      builder: (context, _) {
+        final totalCount = _albumsVirtual.total;
+        return Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 4.0),
+              child: Row(
+                children: [
+                  _buildCategoryChip(
+                    label: _albumsScopeIndex == 0 && totalCount > 0
+                        ? 'В медиатеке ($totalCount)'
+                        : 'В медиатеке',
+                    isSelected: _albumsScopeIndex == 0,
+                    onSelected: () {
+                      _setAlbumsScope(0);
+                      _albumsVirtual.reset();
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  _buildCategoryChip(
+                    label: _albumsScopeIndex == 1 && totalCount > 0
+                        ? 'Все на сайте ($totalCount)'
+                        : 'Все на сайте',
+                    isSelected: _albumsScopeIndex == 1,
+                    onSelected: () {
+                      _setAlbumsScope(1);
+                      _albumsVirtual.reset();
+                    },
+                  ),
+                ],
               ),
-              const SizedBox(width: 8),
-              _buildCategoryChip(
-                label: _globalAlbumsTotal > _globalAlbums.length
-                    ? 'Все на сайте (${_globalAlbums.length}/$_globalAlbumsTotal)'
-                    : 'Все на сайте (${_globalAlbums.length})',
-                isSelected: _albumsScopeIndex == 1,
-                onSelected: () {
-                  _setAlbumsScope(1);
-                  if (_globalAlbums.isEmpty) _loadAlbums();
-                  if (isSearch) _performAlbumsSearch(_librarySearchQuery);
-                },
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: (_isLoadingAlbums || (isSearch && _isSearchingAlbums)) && albums.isEmpty
-              ? _buildAlbumSkeletonGrid()
-              : albums.isEmpty
-                  ? Center(
+            ),
+            Expanded(
+              child: VirtualPagedGridView<Album>(
+                controller: _albumsVirtual,
+                scrollController: _albumsScrollController,
+                skeletonBuilder: (_) => const AlbumGridSkeleton(),
+                emptyWidget: Center(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.album_outlined, size: 54, color: AppTheme.textMuted),
+                      const SizedBox(height: 12),
+                      Text(
+                        _librarySearchQuery.isEmpty
+                            ? 'Альбомов пока нет'
+                            : 'Ничего не найдено по запросу «$_librarySearchQuery»',
+                        style: const TextStyle(color: AppTheme.textMuted),
+                      ),
+                      if (_librarySearchQuery.isEmpty) ...[
+                        const SizedBox(height: 12),
+                        FilledButton.tonal(
+                          onPressed: _loadAlbums,
+                          child: const Text('Загрузить альбомы'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                itemBuilder: (context, alb, idx) {
+                  return GestureDetector(
+                    onTap: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => AlbumDetailScreen(
+                            albumId: alb.id,
+                            initialAlbum: alb,
+                            audioHandler: widget.audioHandler,
+                          ),
+                        ),
+                      );
+                    },
+                    onLongPress: () {
+                      HapticFeedback.mediumImpact();
+                      TrackActionSheet.showForAlbum(
+                        context,
+                        album: alb,
+                        audioHandler: widget.audioHandler,
+                      );
+                    },
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: AppTheme.bg2,
+                        borderRadius: BorderRadius.circular(16),
+                      ),
                       child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Icon(Icons.album_outlined, size: 54, color: AppTheme.textMuted),
-                          const SizedBox(height: 12),
-                          Text(
-                            _librarySearchQuery.isEmpty
-                                ? 'Альбомов пока нет'
-                                : 'Ничего не найдено по запросу «$_librarySearchQuery»',
-                            style: const TextStyle(color: AppTheme.textMuted),
-                          ),
-                          if (_librarySearchQuery.isEmpty) ...[
-                            const SizedBox(height: 12),
-                            FilledButton.tonal(
-                              onPressed: _loadAlbums,
-                              child: const Text('Загрузить альбомы'),
-                            ),
-                          ],
-                        ],
-                      ),
-                    )
-                  : GridView.builder(
-                      controller: _albumsScrollController,
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 2,
-                        crossAxisSpacing: 14,
-                        mainAxisSpacing: 14,
-                        childAspectRatio: 0.78,
-                      ),
-                      itemCount: albums.length,
-                      itemBuilder: (context, idx) {
-                        final alb = albums[idx];
-                        return GestureDetector(
-                          onTap: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (_) => AlbumDetailScreen(
-                                  albumId: alb.id,
-                                  initialAlbum: alb,
-                                  audioHandler: widget.audioHandler,
-                                ),
-                              ),
-                            );
-                          },
-                          onLongPress: () {
-                            HapticFeedback.mediumImpact();
-                            TrackActionSheet.showForAlbum(
-                              context,
-                              album: alb,
-                              audioHandler: widget.audioHandler,
-                            );
-                          },
-                          child: Container(
-                            decoration: BoxDecoration(
-                              color: AppTheme.bg2,
-                              borderRadius: BorderRadius.circular(16),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(
-                                  child: ClipRRect(
-                                    borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
-                                    child: SizedBox(
-                                      width: double.infinity,
-                                      child: alb.coverUrl != null
-                                          ? CachedNetworkImage(
-                                              imageUrl: alb.coverUrl!,
-                                              fit: BoxFit.cover,
-                                              placeholder: (_, __) => Container(color: AppTheme.bg3),
-                                              errorWidget: (_, __, ___) => Container(
-                                                color: AppTheme.bg3,
-                                                child: const Icon(Icons.album_rounded, color: AppTheme.textMuted, size: 40),
-                                              ),
-                                            )
-                                          : Container(
-                                              color: AppTheme.bg3,
-                                              child: const Icon(Icons.album_rounded, color: AppTheme.textMuted, size: 40),
-                                            ),
-                                    ),
-                                  ),
-                                ),
-                                Padding(
-                                  padding: const EdgeInsets.all(10.0),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        alb.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppTheme.textPrimary),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        alb.artist,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
-                                      ),
-                                      if (alb.year != null && alb.year! > 0)
-                                        Text(
-                                          '${alb.year}',
-                                          style: const TextStyle(fontSize: 10, color: AppTheme.textMuted),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-        ),
-      ],
-    );
-  }
-
-  /// Вкладка Артисты (В медиатеке / На сайте)
-  Widget _buildArtistsView() {
-    final bool isSearch = _librarySearchQuery.isNotEmpty;
-    final artists = isSearch
-        ? _artistsSearchResults
-        : (_artistsScopeIndex == 0 ? _libraryArtists : _globalArtists);
-    final bool isLoadingMore = isSearch ? _isLoadingMoreArtistsSearch : _isLoadingMoreArtists;
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 4.0),
-          child: Row(
-            children: [
-              _buildCategoryChip(
-                label: _libraryArtistsTotal > _libraryArtists.length
-                    ? 'В медиатеке (${_libraryArtists.length}/$_libraryArtistsTotal)'
-                    : 'В медиатеке (${_libraryArtists.length})',
-                isSelected: _artistsScopeIndex == 0,
-                onSelected: () {
-                  _setArtistsScope(0);
-                  if (_libraryArtists.isEmpty) _loadArtists();
-                  if (isSearch) _performArtistsSearch(_librarySearchQuery);
-                },
-              ),
-              const SizedBox(width: 8),
-              _buildCategoryChip(
-                label: _globalArtistsTotal > _globalArtists.length
-                    ? 'Все на сайте (${_globalArtists.length}/$_globalArtistsTotal)'
-                    : 'Все на сайте (${_globalArtists.length})',
-                isSelected: _artistsScopeIndex == 1,
-                onSelected: () {
-                  _setArtistsScope(1);
-                  if (_globalArtists.isEmpty) _loadArtists();
-                  if (isSearch) _performArtistsSearch(_librarySearchQuery);
-                },
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: (_isLoadingArtists || (isSearch && _isSearchingArtists)) && artists.isEmpty
-              ? _buildArtistSkeletonList()
-              : artists.isEmpty
-                  ? Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const Icon(Icons.person_outline_rounded, size: 54, color: AppTheme.textMuted),
-                          const SizedBox(height: 12),
-                          Text(
-                            _librarySearchQuery.isEmpty
-                                ? 'Артистов пока нет'
-                                : 'Ничего не найдено по запросу «$_librarySearchQuery»',
-                            style: const TextStyle(color: AppTheme.textMuted),
-                          ),
-                          if (_librarySearchQuery.isEmpty) ...[
-                            const SizedBox(height: 12),
-                            FilledButton.tonal(
-                              onPressed: _loadArtists,
-                              child: const Text('Загрузить артистов'),
-                            ),
-                          ],
-                        ],
-                      ),
-                    )
-                  : ListView.builder(
-                      key: const PageStorageKey<String>('home_artists_scroll'),
-                      controller: _artistsScrollController,
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                      itemCount: artists.length + (isLoadingMore ? 1 : 0),
-                      itemBuilder: (context, idx) {
-                        if (idx >= artists.length) {
-                          return const Center(
-                            child: Padding(
-                              padding: EdgeInsets.symmetric(vertical: 12),
+                          Expanded(
+                            child: ClipRRect(
+                              borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
                               child: SizedBox(
-                                width: 22,
-                                height: 22,
-                                child: CircularProgressIndicator(strokeWidth: 2.4, color: AppTheme.accent),
-                              ),
-                            ),
-                          );
-                        }
-                        final art = artists[idx];
-                        return Card(
-                          margin: const EdgeInsets.symmetric(vertical: 4),
-                          child: ListTile(
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-                            leading: Container(
-                              width: 48,
-                              height: 48,
-                              decoration: const BoxDecoration(shape: BoxShape.circle),
-                              child: ClipOval(
-                                child: art.imageUrl != null
+                                width: double.infinity,
+                                child: alb.coverUrl != null
                                     ? CachedNetworkImage(
-                                        imageUrl: art.imageUrl!,
+                                        imageUrl: alb.coverUrl!,
                                         fit: BoxFit.cover,
                                         placeholder: (_, __) => Container(color: AppTheme.bg3),
                                         errorWidget: (_, __, ___) => Container(
                                           color: AppTheme.bg3,
-                                          child: const Icon(Icons.person_rounded, color: AppTheme.textMuted),
+                                          child: const Icon(Icons.album_rounded, color: AppTheme.textMuted, size: 40),
                                         ),
                                       )
                                     : Container(
                                         color: AppTheme.bg3,
-                                        child: const Icon(Icons.person_rounded, color: AppTheme.textMuted),
+                                        child: const Icon(Icons.album_rounded, color: AppTheme.textMuted, size: 40),
                                       ),
                               ),
                             ),
-                            title: Text(
-                              art.name,
-                              style: const TextStyle(fontWeight: FontWeight.bold, color: AppTheme.textPrimary),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            subtitle: Text(
-                              [
-                                if (art.trackCount > 0) '${art.trackCount} треков',
-                                if (art.albumCount > 0) '${art.albumCount} альбомов',
-                              ].join(' • '),
-                              style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
-                            ),
-                            trailing: const Icon(Icons.chevron_right_rounded, color: AppTheme.textMuted),
-                            onTap: () {
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                  builder: (_) => ArtistDetailScreen(
-                                    artistName: art.name,
-                                    initialArtist: art,
-                                    audioHandler: widget.audioHandler,
-                                  ),
-                                ),
-                              );
-                            },
-                            onLongPress: () {
-                              HapticFeedback.mediumImpact();
-                              TrackActionSheet.showForArtist(
-                                context,
-                                artistName: art.name,
-                                audioHandler: widget.audioHandler,
-                              );
-                            },
                           ),
-                        );
-                      },
-                    ),
-        ),
-      ],
-    );
-  }
-
-  /// Скелетон-заглушка сетки альбомов на время первой загрузки.
-  Widget _buildAlbumSkeletonGrid() {
-    return GridView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
-        crossAxisSpacing: 12,
-        mainAxisSpacing: 12,
-        childAspectRatio: 0.78,
-      ),
-      itemCount: 6,
-      itemBuilder: (context, idx) {
-        return Container(
-          decoration: BoxDecoration(
-            color: AppTheme.bg2,
-            borderRadius: BorderRadius.circular(16),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: Container(
-                  decoration: const BoxDecoration(
-                    color: AppTheme.bg3,
-                    borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-                  ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.all(10.0),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Container(
-                      height: 12,
-                      width: 110,
-                      decoration: BoxDecoration(
-                        color: AppTheme.bg3,
-                        borderRadius: BorderRadius.circular(6),
+                          Padding(
+                            padding: const EdgeInsets.all(10.0),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  alb.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppTheme.textPrimary),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  alb.artist,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+                                ),
+                                if (alb.year != null && alb.year! > 0)
+                                  Text(
+                                    '${alb.year}',
+                                    style: const TextStyle(fontSize: 10, color: AppTheme.textMuted),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 6),
-                    Container(
-                      height: 9,
-                      width: 70,
-                      decoration: BoxDecoration(
-                        color: AppTheme.bg3,
-                        borderRadius: BorderRadius.circular(5),
-                      ),
-                    ),
-                  ],
-                ),
+                  );
+                },
               ),
-            ],
-          ),
+            ),
+          ],
         );
       },
     );
   }
 
-  /// Скелетон-заглушка списка артистов на время первой загрузки.
-  ///
-  /// Раньше вместо него крутился одинокий спиннер — экран «прыгал»,
-  /// когда приходили данные. Скелетон держит ту же геометрию, что и
-  /// реальные карточки, поэтому переход получается бесшовным.
-  Widget _buildArtistSkeletonList() {
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-      itemCount: 8,
-      itemBuilder: (context, idx) {
-        return Card(
-          margin: const EdgeInsets.symmetric(vertical: 4),
-          child: ListTile(
-            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-            leading: Container(
-              width: 48,
-              height: 48,
-              decoration: const BoxDecoration(color: AppTheme.bg3, shape: BoxShape.circle),
-            ),
-            title: Container(
-              height: 13,
-              width: 140,
-              decoration: BoxDecoration(
-                color: AppTheme.bg3,
-                borderRadius: BorderRadius.circular(6),
+  /// Вкладка Артисты (В медиатеке / На сайте)
+  Widget _buildArtistsView() {
+    return ListenableBuilder(
+      listenable: _artistsVirtual,
+      builder: (context, _) {
+        final totalCount = _artistsVirtual.total;
+        return Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 4.0),
+              child: Row(
+                children: [
+                  _buildCategoryChip(
+                    label: _artistsScopeIndex == 0 && totalCount > 0
+                        ? 'В медиатеке ($totalCount)'
+                        : 'В медиатеке',
+                    isSelected: _artistsScopeIndex == 0,
+                    onSelected: () {
+                      _setArtistsScope(0);
+                      _artistsVirtual.reset();
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  _buildCategoryChip(
+                    label: _artistsScopeIndex == 1 && totalCount > 0
+                        ? 'Все на сайте ($totalCount)'
+                        : 'Все на сайте',
+                    isSelected: _artistsScopeIndex == 1,
+                    onSelected: () {
+                      _setArtistsScope(1);
+                      _artistsVirtual.reset();
+                    },
+                  ),
+                ],
               ),
             ),
-            subtitle: Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Container(
-                height: 10,
-                width: 90,
-                decoration: BoxDecoration(
-                  color: AppTheme.bg3,
-                  borderRadius: BorderRadius.circular(5),
-                ),
+            Expanded(
+              child: VirtualPagedListView<Artist>(
+                controller: _artistsVirtual,
+                storageKey: const PageStorageKey<String>('home_artists_scroll'),
+                scrollController: _artistsScrollController,
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                itemExtent: 76.0,
+                emptyText: _librarySearchQuery.isEmpty
+                    ? 'Артистов пока нет'
+                    : 'Ничего не найдено по запросу «$_librarySearchQuery»',
+                skeletonBuilder: (_) => const ArtistSkeleton(),
+                itemBuilder: (context, art, idx) {
+                  return Card(
+                    margin: const EdgeInsets.symmetric(vertical: 4),
+                    child: ListTile(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+                      leading: Container(
+                        width: 48,
+                        height: 48,
+                        decoration: const BoxDecoration(shape: BoxShape.circle),
+                        child: ClipOval(
+                          child: art.imageUrl != null
+                              ? CachedNetworkImage(
+                                  imageUrl: art.imageUrl!,
+                                  fit: BoxFit.cover,
+                                  placeholder: (_, __) => Container(color: AppTheme.bg3),
+                                  errorWidget: (_, __, ___) => Container(
+                                    color: AppTheme.bg3,
+                                    child: const Icon(Icons.person_rounded, color: AppTheme.textMuted),
+                                  ),
+                                )
+                              : Container(
+                                  color: AppTheme.bg3,
+                                  child: const Icon(Icons.person_rounded, color: AppTheme.textMuted),
+                                ),
+                        ),
+                      ),
+                      title: Text(
+                        art.name,
+                        style: const TextStyle(fontWeight: FontWeight.bold, color: AppTheme.textPrimary),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: Text(
+                        [
+                          if (art.trackCount > 0) '${art.trackCount} треков',
+                          if (art.albumCount > 0) '${art.albumCount} альбомов',
+                        ].join(' • '),
+                        style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded, color: AppTheme.textMuted),
+                      onTap: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => ArtistDetailScreen(
+                              artistName: art.name,
+                              initialArtist: art,
+                              audioHandler: widget.audioHandler,
+                            ),
+                          ),
+                        );
+                      },
+                      onLongPress: () {
+                        HapticFeedback.mediumImpact();
+                        TrackActionSheet.showForArtist(
+                          context,
+                          artistName: art.name,
+                          audioHandler: widget.audioHandler,
+                        );
+                      },
+                    ),
+                  );
+                },
               ),
             ),
-          ),
+          ],
         );
       },
     );

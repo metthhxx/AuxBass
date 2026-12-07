@@ -53,6 +53,7 @@ class ApiService {
     int page = 1,
     int perPage = 100,
     String? search,
+    CancelToken? cancelToken,
   }) async {
     try {
       final params = <String, dynamic>{'page': page, 'per_page': perPage};
@@ -63,6 +64,7 @@ class ApiService {
       final response = await _dio.get(
         '/tracks',
         queryParameters: params,
+        cancelToken: cancelToken,
       );
       final items = _parseTracks(response.data);
       final total = (response.data is Map && response.data['total'] != null)
@@ -268,11 +270,16 @@ class ApiService {
   }
 
   /// Получение страницы глобального каталога треков (с метаданными total, page, perPage)
-  Future<PagedTracks> getGlobalTracksPage({int page = 1, int perPage = 100}) async {
+  Future<PagedTracks> getGlobalTracksPage({
+    int page = 1,
+    int perPage = 100,
+    CancelToken? cancelToken,
+  }) async {
     try {
       final response = await _dio.get(
         '/tracks/global',
         queryParameters: {'page': page, 'per_page': perPage},
+        cancelToken: cancelToken,
       );
       final items = _parseTracks(response.data);
       final total = (response.data is Map && response.data['total'] != null)
@@ -296,11 +303,17 @@ class ApiService {
   }
 
   /// Полнотекстовый поиск по всей базе треков на сервере (все 4800+ треков)
-  Future<PagedTracks> searchGlobalTracks(String query, {int page = 1, int perPage = 100}) async {
+  Future<PagedTracks> searchGlobalTracks(
+    String query, {
+    int page = 1,
+    int perPage = 100,
+    CancelToken? cancelToken,
+  }) async {
     try {
       final response = await _dio.get(
         '/tracks/global',
         queryParameters: {'search': query.trim(), 'page': page, 'per_page': perPage},
+        cancelToken: cancelToken,
       );
       final items = _parseTracks(response.data);
       final total = (response.data is Map && response.data['total'] != null)
@@ -811,11 +824,17 @@ class ApiService {
   }
 
   /// Страница медиатеки конкретного пользователя с метаданными пагинации
-  Future<PagedTracks> getUserLibraryPage(int userId, {int page = 1, int perPage = 100}) async {
+  Future<PagedTracks> getUserLibraryPage(
+    int userId, {
+    int page = 1,
+    int perPage = 100,
+    CancelToken? cancelToken,
+  }) async {
     try {
       final response = await _dio.get(
         '/social/user/$userId/library',
         queryParameters: {'page': page, 'per_page': perPage},
+        cancelToken: cancelToken,
       );
       final items = _parseTracks(response.data);
       final total = (response.data is Map && response.data['total'] != null)
@@ -910,6 +929,7 @@ class ApiService {
     int limit = 50,
     int offset = 0,
     String? search,
+    CancelToken? cancelToken,
   }) async {
     final safeLimit = limit.clamp(1, 100);
     final path = scope == 'global' ? '/albums/global' : '/albums';
@@ -919,7 +939,11 @@ class ApiService {
       params['search'] = trimmed;
     }
     try {
-      final response = await _dio.get(path, queryParameters: params);
+      final response = await _dio.get(
+        path,
+        queryParameters: params,
+        cancelToken: cancelToken,
+      );
       final data = response.data;
       final list = (data is Map && data['items'] is List)
           ? data['items'] as List
@@ -1011,6 +1035,7 @@ class ApiService {
     int limit = 50,
     int offset = 0,
     String? search,
+    CancelToken? cancelToken,
   }) async {
     final safeLimit = limit.clamp(1, _artistLimitCap(scope));
     final path = scope == 'global' ? '/artists/global' : '/artists';
@@ -1023,6 +1048,7 @@ class ApiService {
       final response = await _dio.get(
         path,
         queryParameters: params,
+        cancelToken: cancelToken,
       );
       final data = response.data;
       final list = (data is Map && data['items'] is List)
@@ -1090,6 +1116,7 @@ class ApiService {
     String scope = 'library',
     int limit = 100,
     int offset = 0,
+    CancelToken? cancelToken,
   }) async {
     final safeLimit = limit.clamp(1, 100);
     try {
@@ -1097,6 +1124,7 @@ class ApiService {
       final response = await _dio.get(
         '/artists/$encoded/tracks',
         queryParameters: {'scope': scope, 'limit': safeLimit, 'offset': offset},
+        cancelToken: cancelToken,
       );
       final items = _parseTracks(response.data);
       final total = (response.data is Map && response.data['total'] != null)
