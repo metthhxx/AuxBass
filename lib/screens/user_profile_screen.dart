@@ -11,6 +11,7 @@ import '../services/audio_player_handler.dart';
 import '../services/paged_virtual_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/scroll_aware_image.dart';
 import '../widgets/skeleton_widgets.dart';
 import '../widgets/track_playing_builder.dart';
 import '../widgets/track_tile.dart';
@@ -222,9 +223,11 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
           leadingOffset: 300.0,
         );
       },
-      child: CustomScrollView(
-        controller: _scrollController,
-        slivers: [
+      child: ScrollImageScope(
+        isFastScrolling: _tracksController.isFastScrollingNotifier,
+        child: CustomScrollView(
+          controller: _scrollController,
+          slivers: [
         // Карточка пользователя
         SliverToBoxAdapter(
           child: Padding(
@@ -651,6 +654,7 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
             ),
         ],
       ],
+    ),
     ),
     );
   }

@@ -1,10 +1,10 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/track.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_handler.dart';
 import '../theme/app_theme.dart';
+import 'scroll_aware_image.dart';
 import 'track_action_sheet.dart';
 
 class TrackTile extends StatefulWidget {
@@ -93,18 +93,18 @@ class _TrackTileState extends State<TrackTile> {
                 width: 50,
                 height: 50,
                 child: track.fullCoverUrl != null
-                    ? CachedNetworkImage(
+                    ? ScrollAwareImage(
                         imageUrl: track.fullCoverUrl!,
                         memCacheWidth: 120,
                         memCacheHeight: 120,
                         maxWidthDiskCache: 250,
                         maxHeightDiskCache: 250,
                         fit: BoxFit.cover,
-                        placeholder: (_, __) => Container(
+                        placeholder: Container(
                           color: AppTheme.bg3,
                           child: const Icon(Icons.music_note_rounded, color: AppTheme.textMuted, size: 24),
                         ),
-                        errorWidget: (_, __, ___) => Container(
+                        errorWidget: Container(
                           color: AppTheme.bg3,
                           child: const Icon(Icons.music_note_rounded, color: AppTheme.textMuted, size: 24),
                         ),

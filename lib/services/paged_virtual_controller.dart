@@ -32,6 +32,7 @@ class PagedVirtualController<T> extends ChangeNotifier {
   final Map<int, T> _items = <int, T>{};
   final Set<int> _loadedPages = <int>{};
   final Map<int, CancelToken> _pendingPages = <int, CancelToken>{};
+  final ValueNotifier<bool> isFastScrollingNotifier = ValueNotifier<bool>(false);
 
   Timer? _dwellTimer;
   int _lastFirstVisible = 0;
@@ -117,10 +118,18 @@ class PagedVirtualController<T> extends ChangeNotifier {
 
     _cancelOutOfRangePending(_lastFirstVisible, _lastLastVisible);
 
+    final isFast = velocityPxPerMs > 0.8;
+    if (isFast && !isFastScrollingNotifier.value) {
+      isFastScrollingNotifier.value = true;
+    }
+
     final delayMs = velocityPxPerMs > 1.0 ? 100 : 30;
     _dwellTimer?.cancel();
     _dwellTimer = Timer(Duration(milliseconds: delayMs), () {
       _dwellTimer = null;
+      if (isFastScrollingNotifier.value) {
+        isFastScrollingNotifier.value = false;
+      }
       _checkNeededPages(_lastFirstVisible, _lastLastVisible);
     });
   }
@@ -131,6 +140,9 @@ class PagedVirtualController<T> extends ChangeNotifier {
     _lastLastVisible = max(_lastFirstVisible, lastVisible);
     _dwellTimer?.cancel();
     _dwellTimer = null;
+    if (isFastScrollingNotifier.value) {
+      isFastScrollingNotifier.value = false;
+    }
     _cancelOutOfRangePending(_lastFirstVisible, _lastLastVisible);
     _checkNeededPages(_lastFirstVisible, _lastLastVisible);
   }
@@ -276,6 +288,7 @@ class PagedVirtualController<T> extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _abortAllPending();
+    isFastScrollingNotifier.dispose();
     _items.clear();
     _loadedPages.clear();
     super.dispose();

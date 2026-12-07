@@ -2,6 +2,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import '../services/paged_virtual_controller.dart';
 import '../theme/app_theme.dart';
+import 'scroll_aware_image.dart';
 
 class ScrollVelocityTracker {
   double _lastPixels = 0;
@@ -116,19 +117,22 @@ class _VirtualPagedListViewState<T> extends State<VirtualPagedListView<T>> {
             widget.itemExtent,
             tracker: _tracker,
           ),
-          child: ListView.builder(
-            key: widget.storageKey,
-            controller: widget.scrollController,
-            padding: widget.padding,
-            itemExtent: widget.itemExtent,
-            itemCount: ctrl.total,
-            itemBuilder: (context, index) {
-              final item = ctrl.itemAt(index);
-              if (item == null) {
-                return widget.skeletonBuilder(context);
-              }
-              return widget.itemBuilder(context, item, index);
-            },
+          child: ScrollImageScope(
+            isFastScrolling: ctrl.isFastScrollingNotifier,
+            child: ListView.builder(
+              key: widget.storageKey,
+              controller: widget.scrollController,
+              padding: widget.padding,
+              itemExtent: widget.itemExtent,
+              itemCount: ctrl.total,
+              itemBuilder: (context, index) {
+                final item = ctrl.itemAt(index);
+                if (item == null) {
+                  return widget.skeletonBuilder(context);
+                }
+                return widget.itemBuilder(context, item, index);
+              },
+            ),
           ),
         );
       },
@@ -222,23 +226,26 @@ class _VirtualPagedGridViewState<T> extends State<VirtualPagedGridView<T>> {
             crossAxisCount: widget.crossAxisCount,
             tracker: _tracker,
           ),
-          child: GridView.builder(
-            controller: widget.scrollController,
-            padding: widget.padding,
-            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: widget.crossAxisCount,
-              crossAxisSpacing: widget.crossAxisSpacing,
-              mainAxisSpacing: widget.mainAxisSpacing,
-              childAspectRatio: widget.childAspectRatio,
+          child: ScrollImageScope(
+            isFastScrolling: ctrl.isFastScrollingNotifier,
+            child: GridView.builder(
+              controller: widget.scrollController,
+              padding: widget.padding,
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: widget.crossAxisCount,
+                crossAxisSpacing: widget.crossAxisSpacing,
+                mainAxisSpacing: widget.mainAxisSpacing,
+                childAspectRatio: widget.childAspectRatio,
+              ),
+              itemCount: ctrl.total,
+              itemBuilder: (context, index) {
+                final item = ctrl.itemAt(index);
+                if (item == null) {
+                  return widget.skeletonBuilder(context);
+                }
+                return widget.itemBuilder(context, item, index);
+              },
             ),
-            itemCount: ctrl.total,
-            itemBuilder: (context, index) {
-              final item = ctrl.itemAt(index);
-              if (item == null) {
-                return widget.skeletonBuilder(context);
-              }
-              return widget.itemBuilder(context, item, index);
-            },
           ),
         );
       },

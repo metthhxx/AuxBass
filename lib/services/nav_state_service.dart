@@ -11,7 +11,7 @@ class NavState {
   /// Индекс нижней панели: 0 Главная, 1 Поиск, 2 Библиотека, 3 Любимые, 4 Кенты.
   final int navIndex;
 
-  /// Под-таб «Библиотеки»: 0 Все треки, 1 Плейлисты, 2 Альбомы, 3 Артисты, 4 История.
+  /// Под-таб «Библиотеки»: 0 Обзор, 1 Все треки, 2 Плейлисты, 3 Альбомы, 4 Артисты, 5 История.
   final int libraryFilter;
 
   /// Источник поиска: 0 Мои треки, 1 Треки на сайте.
@@ -53,7 +53,7 @@ class NavStateService {
   /// Границы допустимых значений — защита от «мусора» в prefs
   /// (например, после отката версии, где табов было меньше).
   static const int _navCount = 5;
-  static const int _libraryFilterCount = 5;
+  static const int _libraryFilterCount = 6;
   static const int _searchSourceCount = 2;
   static const int _kentySubTabCount = 5;
   static const int _scopeCount = 2;
